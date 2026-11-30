@@ -84,7 +84,12 @@ const {
     isBoilerplateIntro,
     isReferenceOnlyChapterTitle,
     keepLastDuplicateHeadingPositions,
-    orderCosmicTableData
+    orderCosmicTableData,
+    stripUiJargonFromProcessName,
+    sanitizeSubProcessDesc,
+    disambiguateSubProcessDesc,
+    auditCosmicTableQuality,
+    sanitizeCosmicTableData
 } = require('./cosmic-quality');
 const {
     preprocessDocument,
@@ -436,6 +441,9 @@ function buildCosmicRepairPrompt(functionName, useEnhancedExperience = false) {
 
 要求：
 - ${policy.rule}
+- 总行数不超过5条；规则驱动生成/重算/合单类可采用 ERRWX（读业务明细+读规则配置），审批/锁库/归档双表落库类可采用 ERWWX（更新主表+写入联动台账表）
+- subProcess 描述严格≤15个汉字且完整自然，严禁含“校验/验证/核查/统计/计算/分析”（含“审核查阅/审核查询”隐含“核查”）及半截残词（如“查阅志/触发令/审计志”）
+- dataAttributes 至少4个具体中文字段，用中文顿号（、）分隔
 - 只输出JSON数组，不要任何其他文字
 
 输出格式示例：
@@ -553,7 +561,9 @@ function qualifyFunctionNames(functions = [], chapterName = '', moduleStructure 
 
     return functions.map(func => {
         const originalName = String(func.functionName || '').trim();
-        let qualifiedName = originalName;
+        let qualifiedName = typeof stripUiJargonFromProcessName === 'function'
+            ? stripUiJargonFromProcessName(originalName)
+            : originalName;
         if (qualifiers.size > 0) {
             const strippedLead = qualifiedName.replace(/^\s*(?:\[.*?\]\s*)?/, '');
             const leadOffset = qualifiedName.length - strippedLead.length;
@@ -1497,11 +1507,13 @@ function parseMarkdownTable(markdown, referenceNames = null, headingContext = nu
         // V3.2 修复：E 行子过程描述为空时不应跳过整行，给一个默认描述
         if (!cleanSubProcess) {
             if (dmt === 'E' && currentFunctionalProcess) {
-                cleanSubProcess = `接收${currentFunctionalProcess}请求`;
+                cleanSubProcess = sanitizeSubProcessDesc(`接收${currentFunctionalProcess}请求`, { dmt: 'E', processName: currentFunctionalProcess });
                 console.log(`  ⚠️ V3.2兼容: E行子过程描述为空，自动补充: "${cleanSubProcess}"`);
             } else {
                 continue; // 非E行且无子过程描述，跳过
             }
+        } else {
+            cleanSubProcess = sanitizeSubProcessDesc(cleanSubProcess, { dmt, processName: currentFunctionalProcess });
         }
 
         tableData.push({
@@ -1557,7 +1569,7 @@ function parseMarkdownTable(markdown, referenceNames = null, headingContext = nu
                             functionalUser: row.functionalUser || currentFunctionalUser || '',
                             triggerEvent: row.triggerEvent || currentTriggerEvent || '',
                             functionalProcess: processName,
-                            subProcessDesc: `接收${processName}请求`,
+                            subProcessDesc: sanitizeSubProcessDesc(`接收${processName}请求`, { dmt: 'E', processName }),
                             dataMovementType: 'E',
                             dataGroup: `${processName}请求数据`,
                             dataAttributes: '请求标识、触发时间、操作类型、请求参数',
@@ -1598,7 +1610,7 @@ function parseMarkdownTable(markdown, referenceNames = null, headingContext = nu
         console.log(`  🏷️ 已按功能过程独立分配层级（共 ${Object.keys(functionLevelMap).length} 个映射）`);
     }
 
-    return limitSubprocessesPerFunction(deduplicateTableData(tableData));
+    return sanitizeCosmicTableData(limitSubprocessesPerFunction(deduplicateTableData(tableData))).tableData;
 }
 
 /**
@@ -1815,8 +1827,8 @@ function deduplicateTableData(tableData) {
             for (const row of rows) {
                 if (!firstKept) { firstKept = true; continue; }
                 const original = tableData[row.index].subProcessDesc;
-                const prefixMatch = original.match(/^(接收|读取|保存|更新|返回|呈现|记录|检索|获取|查询|写入|删除|批量)/);
-                const newName = makeUniqueName(original, row.processName, allDescNames, prefixMatch ? prefixMatch[1] : null);
+                const dmt = tableData[row.index].dataMovementType || '';
+                const newName = disambiguateSubProcessDesc(original, row.processName, allDescNames, { dmt, maxLength: 15 });
                 if (newName !== original) {
                     allDescNames.delete(original.toLowerCase().trim());
                     tableData[row.index].subProcessDesc = newName;
@@ -1879,14 +1891,15 @@ function deduplicateTableData(tableData) {
             }
         }
 
-        // ——— 步骤5：子过程描述绝对去重（关键词融入） ———
+        // ——— 步骤5：子过程描述绝对去重（≤15字安全去重） ———
         const descAbsCheck = new Set();
         for (let i = 0; i < tableData.length; i++) {
             const desc = tableData[i].subProcessDesc;
             if (!desc) continue;
             const key = desc.toLowerCase().trim();
             if (descAbsCheck.has(key)) {
-                const newName = makeUniqueName(desc, rowProcessMap[i], descAbsCheck);
+                const dmt = tableData[i].dataMovementType || '';
+                const newName = disambiguateSubProcessDesc(desc, rowProcessMap[i], descAbsCheck, { dmt, maxLength: 15 });
                 tableData[i].subProcessDesc = newName;
                 descAbsCheck.add(newName.toLowerCase().trim());
                 fixedThisRound++;
@@ -1955,14 +1968,15 @@ function forceKeywordDedup(tableData, rowProcessMap) {
         }
     }
 
-    // 子过程描述去重
+    // 子过程描述去重（严格保持≤15字且无禁词/残词）
     const descSeen = new Set();
     for (let i = 0; i < tableData.length; i++) {
         const desc = tableData[i].subProcessDesc;
         if (!desc) continue;
         const key = desc.toLowerCase().trim();
         if (descSeen.has(key)) {
-            const newName = makeUniqueName(desc, rowProcessMap[i], descSeen);
+            const dmt = tableData[i].dataMovementType || '';
+            const newName = disambiguateSubProcessDesc(desc, rowProcessMap[i], descSeen, { dmt, maxLength: 15 });
             tableData[i].subProcessDesc = newName;
             descSeen.add(newName.toLowerCase().trim());
         } else {
@@ -3743,9 +3757,9 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
 
         const SUPPLEMENT_ANGLES = [
             '重点排查文档中后段、表格逐行、分点列表及细节说明里尚未覆盖的业务对象与独立功能过程。',
-            '重点做业务对象独立操作拆细：核查原文提及的每个实体/台账/配置项，补全原文支持但此前被合并遗漏的新增、修改、删除、列表查询、详情查看、启用/停用、批量处理、导入、导出等独立功能（不要停留在笼统的“管理/维护xxx”）。',
-            '重点深挖流程与数据分析：核查审批/工单/派单流转各独立环节（提交、受理、审批、驳回、派发、处理、复核、归档）、不同业务视角的看板/报表/排名/明细下钻查询、指标计算、阈值检测与预警通知。',
-            '重点核查自动化与外部协同：核查定时同步/汇总/巡检/归档任务、外部系统接收/拉取/推送接口（按方向与对象分别拆分）、规则/策略/模板/参数配置及权限/审计日志查询等文档已有依据的功能。'
+            '重点做四段式数据闭环核查：检查统计看板、指标报表和待办工作台是否只拆了“查询”而遗漏原文支持的“定时生成统计/汇总结果”“人工触发重算/修改统计结果”以及审批/状态流转管理；核查实体独立增删改查/详情/导入导出。',
+            '重点深挖核心算法分支与流程节点：核查不同业务路由或厂家分支（如池内与跨池、华为/中兴/非直连分支）、独立派生指标/状态标签/中间方案生成，以及审批/工单/派单流转各独立环节（提交、初审、复核、驳回、派发、回填、取消释放、归档）。',
+            '重点核查工作台场景闭环、自动化与外部协同：核查综合工作台内嵌的改方案/审批/派单真实事务（严禁重复抄录其他独立页）、定时同步/汇总/巡检/归档任务、外部系统接收/拉取/推送接口及规则/模板/参数/权限配置。'
         ];
 
         let supplementAttempts = 0;
@@ -4202,13 +4216,16 @@ ${completenessRule}
             throw new Error(`COSMIC拆分缺少功能过程：${processReconciliation.missing.join('、')}`);
         }
         tableData = processReconciliation.tableData;
+        const sanitizedSplit = sanitizeCosmicTableData(tableData, { useEnhancedExperience });
+        tableData = sanitizedSplit.tableData;
 
-        console.log(`✅ COSMIC拆分完成，解析到 ${tableData.length} 条子过程` + (headingContext?.level1 ? `，层级: ${headingContext.level1}` : ''));
+        console.log(`✅ COSMIC拆分完成，解析到 ${tableData.length} 条子过程 (质检 ${sanitizedSplit.diagnostics.score}分，均CFP ${sanitizedSplit.diagnostics.avgCfp})` + (headingContext?.level1 ? `，层级: ${headingContext.level1}` : ''));
         res.json({
             success: true,
             reply,
             tableData,
             count: tableData.length,
+            qualityDiagnostics: sanitizedSplit.diagnostics,
             countDiagnostics: {
                 expectedFunctionCount: processReconciliation.expectedFunctionCount,
                 actualFunctionCount: processReconciliation.actualFunctionCount,
@@ -4581,7 +4598,10 @@ ${completedFunctions.slice(0, 25).map((f, i) => `${i + 1}. ${f}`).join('\n')}${c
             );
         }
 
-        console.log(`✅ 批次 ${batchIndex + 1}/${totalBatches} 完成: ${tableData.length} 条子过程` + (headingContext?.level1 ? `，层级: ${headingContext.level1}` : ''));
+        const sanitizedBatch = sanitizeCosmicTableData(tableData, { useEnhancedExperience });
+        tableData = sanitizedBatch.tableData;
+
+        console.log(`✅ 批次 ${batchIndex + 1}/${totalBatches} 完成: ${tableData.length} 条子过程 (质检 ${sanitizedBatch.diagnostics.score}分，均CFP ${sanitizedBatch.diagnostics.avgCfp})` + (headingContext?.level1 ? `，层级: ${headingContext.level1}` : ''));
         onProgress({ phase: 'finalizing', message: '拆分完成，正在整理结果' });
         return {
             success: true,
@@ -4590,6 +4610,7 @@ ${completedFunctions.slice(0, 25).map((f, i) => `${i + 1}. ${f}`).join('\n')}${c
             count: tableData.length,
             batchIndex,
             totalBatches,
+            qualityDiagnostics: sanitizedBatch.diagnostics,
             countDiagnostics: {
                 expectedFunctionCount: processReconciliation.expectedFunctionCount,
                 actualFunctionCount: processReconciliation.actualFunctionCount,
@@ -5414,7 +5435,10 @@ app.post('/api/export-excel', async (req, res) => {
 
         // 检查是否有功能描述数据
         const hasDescription = tableData.some(r => r.functionDescription);
-        const exportTableData = hasDescription ? ensureFunctionDescriptions(orderCosmicTableData(tableData)) : orderCosmicTableData(tableData);
+        const orderedTableData = hasDescription
+            ? ensureFunctionDescriptions(orderCosmicTableData(tableData))
+            : orderCosmicTableData(tableData);
+        const exportTableData = sanitizeCosmicTableData(orderedTableData).tableData;
         const orderedSequenceDiagrams = orderSequenceDiagrams(sequenceDiagrams, exportTableData);
 
         if (exportTemplate === 'assessment') {

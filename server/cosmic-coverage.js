@@ -13,7 +13,7 @@ async function verifyGroundedCoverage({ documentContent, extractedFunctions, mod
         if (signal?.aborted) throw signal.reason || new Error('覆盖度验证已取消');
         let verified = null;
         const messages = [
-            { role: 'system', content: `${systemPrompt}\n当前只审查提供的原文片段，不以全书预估数补齐。每个missedFunctions项的documentEvidence必须逐字引用当前原文连续4~800字，不能只引用标题/实体名。已在同一业务请求中覆盖的筛选条件、统计指标和内部步骤不能另算遗漏。vagueFunctions只是命名建议，不自动增项。` },
+            { role: 'system', content: `${systemPrompt}\n当前只审查提供的原文片段，不以全书预估数补齐。每个missedFunctions项的documentEvidence必须逐字引用当前原文连续4~800字，不能只引用标题/实体名。已在同一业务请求中覆盖的筛选条件、列表列和内部步骤不能另算遗漏；但原文明确存在独立的定时生成汇总结果、人工触发重算、不同算法/厂家执行分支、或独立审批/状态流转管理且现有清单仅覆盖查询时，应识别为真实遗漏。vagueFunctions只是命名建议，不自动增项。` },
             { role: 'user', content: `【前文，仅作上下文】\n${documentContent.slice(Math.max(0, range.start - 400), range.start)}\n【当前原文：第${range.start + 1}~${range.end}字符】\n${documentContent.slice(range.start, range.end)}\n【后文，仅作上下文】\n${documentContent.slice(range.end, range.end + 400)}\n\n【全局已提取名称，仅用于核对】\n${extractedFunctions.map((name, index) => `${index + 1}. ${name}`).join('\n')}\n只返回当前原文的审查JSON，missedFunctions和vagueFunctions无项时使用[]。` }
         ];
         for (let attempt = 0; attempt < 2 && !verified; attempt += 1) {

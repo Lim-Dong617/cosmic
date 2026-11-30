@@ -123,11 +123,775 @@ function orderCosmicTableData(rows) {
     return groups.flatMap(group => group.rows);
 }
 
+const COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE = /(?:校验|验证|核查|统计|计算|分析)/;
+const COSMIC_CLIPPED_ENDING_RE = /(?:查阅志|审计志|操作志|触发令|查看令|查询令|导出令|处理果|查询果|汇总果|日志记|数据记)$/;
+const COSMIC_UI_JARGON_RE = /(?:(?:\d+|[一二三四五六七八九十两]+)列(?:分页)?|顶部(?:[一二三四五六七八九十两\d]+项)?指标卡(?:片)?|指标卡片|弹窗|弹框|抽屉|高亮标红|标红高亮|高亮展示|色块渲染|图标高亮|按钮点击|点击按钮|页签切换|切换\s*Tab)/i;
+const COSMIC_COMPOUND_VERB_RE = /(?:查询|查看|检索|新增|创建|新建|修改|编辑|更新|删除|作废|导出|导入|上传|下载|审批|审核|驳回|派单|派发|受理|归档|关闭|取消|生成|重算|同步|推送|执行|回填|发布|启用|停用)/;
+const COSMIC_LEADING_SUBPROCESS_VERB_RE = /^(接收|读取|检索|获取|保存|更新|写入|记录|返回|呈现|输出|删除|提交|触发|下发|同步)/;
+
+const DMT_DEFAULT_VERBS = {
+    E: '接收',
+    R: '读取',
+    W: '保存',
+    X: '返回',
+};
+
+const DMT_SUFFIX_CANDIDATES = {
+    E: ['请求', '信号', '参数', '报文', '指令'],
+    R: ['数据', '明细', '规则', '台账', '配置', '清单', '记录'],
+    W: ['记录', '结果', '状态', '台账', '日志', '归档', '明细'],
+    X: ['结果', '响应', '清单', '回执', '状态', '报文'],
+};
+
+const DMT_FALLBACK_ATTRIBUTES = {
+    E: ['请求编号', '触发时间', '操作人', '业务参数', '来源标识', '操作类型'],
+    R: ['记录编号', '业务对象名称', '当前状态', '更新时间', '归属机构', '规则版本'],
+    W: ['记录编号', '变更状态', '保存时间', '操作人', '生效时间', '流水编号'],
+    X: ['响应状态码', '处理结果', '返回条数', '完成时间', '提示信息', '结果标识'],
+};
+
+const COMPLETE_TAIL_NOUN_RE = /(触发信号|查询请求|查看请求|导出请求|操作请求|请求参数|查阅日志|审计日志|操作日志|导出日志|处理结果|查询结果|汇总结果|测算结果|研判结果|审批结果|执行结果|响应结果|规则配置|策略配置|阈值配置|参数配置|业务明细|采集明细|流水明细|数据明细|统计明细|基础资料|主数据表|数据表|规则表|配置表|台账表|结果表|日志表|信号|请求|参数|报文|指令|数据|明细|规则|台账|配置|清单|记录|日志|结果|状态|响应|回执|方案|工单|文件|凭证|指标|报表|信息|模板|策略|权限|归档|库存|锁库|汇总|列表|详情)$/;
+
+function stripUiJargonFromProcessName(name) {
+    const raw = String(name || '').normalize('NFKC').trim();
+    if (!raw) return '';
+    const prefixMatch = raw.match(/^(\[[^\]]+\]\s*)/);
+    const prefix = prefixMatch ? prefixMatch[1] : '';
+    let body = raw.slice(prefix.length).trim();
+
+    body = body
+        .replace(/点击[^\s，,。；;]{1,8}按钮(?:后)?/g, '')
+        .replace(/打开(.{2,16}?)(?:详情)?(?:弹窗|弹框|抽屉)/g, '查看$1详情')
+        .replace(/(?:详情)?(?:弹窗|弹框|抽屉)(?:展示|查看)?/g, '详情')
+        .replace(/(?:顶部)?(?:[一二三四五六七八九十两\d]+项)?(?:KPI)?指标卡片?/g, (match) => (
+            /KPI/i.test(match) ? 'KPI指标统计结果' : '指标统计结果'
+        ))
+        .replace(/(?:\d+|[一二三四五六七八九十两]+)列(?:分页)?/g, '')
+        .replace(/(?:分页|高亮标红|标红高亮|色块渲染|图标高亮)(?=清单|列表|台账|明细|记录|结果|$)/g, '')
+        .replace(/详情详情/g, '详情')
+        .replace(/统计结果统计结果/g, '统计结果')
+        .replace(/^展示(?=.*指标统计结果$)/, '查询')
+        .replace(/\s+/g, '')
+        .trim();
+
+    if (body.length < 2) return raw;
+    return `${prefix}${body}`;
+}
+
+function isPureUiMicroInteractionName(name) {
+    const text = String(name || '').normalize('NFKC').replace(/^\[[^\]]+\]\s*/, '').trim();
+    if (!text) return false;
+    return /^(?:高亮标红|标红高亮|渲染|绘制|切换\s*Tab|切换页签|点击按钮|调整列宽|展开收起|收起弹窗|关闭弹窗|切换深色主题|切换浅色主题|切换皮肤|显示提示气泡|悬停提示)/.test(text);
+}
+
+function hasCompoundProcessConjunction(name) {
+    const text = String(name || '').normalize('NFKC').replace(/^\[[^\]]+\]\s*/, '').trim();
+    if (!text) return false;
+    const match = text.match(/^(.{2,14}?)[与和并及](.{2,14})$/);
+    if (!match) return false;
+    const [, left, right] = match;
+    // 只有连词前后都带有明确业务动作动词时才判定为复合动作粘连（避免误伤“监控与告警清单”等名词短语）
+    return new RegExp(`^(?:定时|批量|人工)?${COSMIC_COMPOUND_VERB_RE.source}`).test(left)
+        && new RegExp(`^(?:定时|批量|人工)?${COSMIC_COMPOUND_VERB_RE.source}`).test(right);
+}
+
+function replaceForbiddenSubProcessVerbs(text) {
+    let out = String(text || '');
+    // 先处理“审核查阅/审核查询”等隐含“核查”子串的陷阱词，避免替换后出现“审审”叠字
+    out = out
+        .replace(/审核查阅/g, '待审查询')
+        .replace(/审核查询/g, '审结查询')
+        .replace(/复核查阅/g, '复审查询')
+        .replace(/复核查询/g, '复审查询')
+        .replace(/审核核查/g, '复审确认')
+        .replace(/审核查/g, '复审')
+        .replace(/核查结果/g, '复审结果')
+        .replace(/核查记录/g, '复审记录')
+        .replace(/核查日志/g, '复审日志')
+        .replace(/核查状态/g, '复审状态')
+        .replace(/核查数据/g, '复审数据')
+        .replace(/核查/g, '审查')
+        .replace(/校验/g, '比对')
+        .replace(/验证/g, '确认')
+        .replace(/统计汇总/g, '汇总')
+        .replace(/统计/g, '汇总')
+        .replace(/计算/g, '测算')
+        .replace(/分析/g, '研判');
+
+    // 二次防线：防止上下文拼接产生“审核查/复核查”等残余禁词
+    if (COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE.test(out)) {
+        out = out
+            .replace(/审核查/g, '复审')
+            .replace(/复核查/g, '复审')
+            .replace(/核查/g, '审查')
+            .replace(/校验/g, '比对')
+            .replace(/验证/g, '确认')
+            .replace(/统计/g, '汇总')
+            .replace(/计算/g, '测算')
+            .replace(/分析/g, '研判');
+    }
+    return out;
+}
+
+function repairClippedSubProcessEndings(text) {
+    return String(text || '')
+        .replace(/查阅志$/, '查阅日志')
+        .replace(/查询志$/, '查询日志')
+        .replace(/审计志$/, '审计日志')
+        .replace(/操作志$/, '操作日志')
+        .replace(/导出志$/, '导出日志')
+        .replace(/触发令$/, '触发信号')
+        .replace(/查看令$/, '查看请求')
+        .replace(/查询令$/, '查询请求')
+        .replace(/导出令$/, '导出请求')
+        .replace(/处理果$/, '处理结果')
+        .replace(/查询果$/, '查询结果')
+        .replace(/汇总果$/, '汇总结果')
+        .replace(/日志记$/, '日志记录')
+        .replace(/数据记$/, '数据记录');
+}
+
+function normalizeTailNoun(rawTail) {
+    const tail = String(rawTail || '');
+    const map3 = {
+        主数据表: '主表',
+        数据表: '数据',
+        规则表: '规则',
+        配置表: '配置',
+        台账表: '台账',
+        结果表: '结果',
+        日志表: '日志',
+    };
+    if (map3[tail]) return map3[tail];
+    return tail.length > 2 ? tail.slice(-2) : tail;
+}
+
+function compressSubProcessNaturally(text, { dmt = '', maxLength = 15 } = {}) {
+    let out = String(text || '').trim();
+    if (out.length <= maxLength) return out;
+
+    // 1. 先移除括号注释和冗余连接词
+    out = out
+        .replace(/[（(][^（）()]*[）)]/g, '')
+        .replace(/的/g, '')
+        .replace(/\s+/g, '')
+        .trim();
+    if (out.length <= maxLength) return out;
+
+    // 2. 语义无损压缩常见冗长短语（不破坏词尾完整性）
+    const shrinkSteps = [
+        [/数据记录/g, '记录'],
+        [/明细数据/g, '明细'],
+        [/数据明细/g, '明细'],
+        [/列表数据/g, '列表'],
+        [/结果数据/g, '结果'],
+        [/相关信息/g, '信息'],
+        [/基础信息/g, '资料'],
+        [/配置信息/g, '配置'],
+        [/处理结果/g, '结果'],
+        [/响应结果/g, '响应'],
+        [/操作请求/g, '请求'],
+        [/触发信号/g, '信号'],
+        [/历史记录/g, '历史'],
+        [/日志记录/g, '日志'],
+        [/汇总数据/g, '汇总'],
+        [/信息表/g, '表'],
+        [/数据表/g, '表'],
+        [/所有|全部|当前|对应|相关|系统内?/g, ''],
+    ];
+    for (const [pattern, replacement] of shrinkSteps) {
+        if (out.length <= maxLength) break;
+        const candidate = out.replace(pattern, replacement);
+        if (candidate.length >= 4) out = candidate;
+    }
+    if (out.length <= maxLength) return out;
+
+    // 3. 保留“动作前缀 + 精炼核心词 + 完整2字名词后缀”，杜绝硬截断出“志/令/果/账表”残词
+    const verbMatch = out.match(COSMIC_LEADING_SUBPROCESS_VERB_RE);
+    const verb = verbMatch ? verbMatch[1] : (DMT_DEFAULT_VERBS[dmt] || '');
+    const afterVerb = verbMatch ? out.slice(verb.length) : out;
+
+    const tailMatch = afterVerb.match(COMPLETE_TAIL_NOUN_RE);
+    const rawTail = tailMatch ? tailMatch[1] : (DMT_SUFFIX_CANDIDATES[dmt]?.[0] || '');
+    const tail = normalizeTailNoun(rawTail);
+    let core = tailMatch ? afterVerb.slice(0, afterVerb.length - rawTail.length) : afterVerb;
+
+    const maxCoreLen = Math.max(2, maxLength - verb.length - tail.length);
+    if (core.length > maxCoreLen) {
+        // 优先去除“任务/业务/管理/模块/信息/数据”这类弱区分度中缀
+        core = core.replace(/(?:管理|模块|业务|功能|信息|数据|内容|项目)/g, '');
+    }
+    if (core.length > maxCoreLen) {
+        core = core.slice(0, maxCoreLen);
+    }
+    let assembled = `${verb}${core}${tail}`;
+    if (assembled.length > maxLength) {
+        const trimCore = Math.max(0, maxLength - verb.length - tail.length);
+        assembled = `${verb}${core.slice(0, trimCore)}${tail}`;
+    }
+    return assembled.slice(0, maxLength);
+}
+
+function sanitizeSubProcessDesc(text, { dmt = '', processName = '', maxLength = 15 } = {}) {
+    let out = String(text || '')
+        .normalize('NFKC')
+        .replace(/[\x00-\x1F\x7F]/g, '')
+        .replace(/\s+/g, '')
+        .trim();
+
+    if (!out && processName) {
+        const cleanProc = String(processName).replace(/^\[[^\]]+\]\s*/, '').trim();
+        const verb = DMT_DEFAULT_VERBS[dmt] || '处理';
+        const suffix = DMT_SUFFIX_CANDIDATES[dmt]?.[0] || '数据';
+        out = `${verb}${cleanProc}${suffix}`;
+    }
+    if (!out) return '';
+
+    // 先修复半截残词（如“审核查阅志”→“审核查阅日志”），再消除禁词与子串陷阱（→“待审查询日志”）
+    out = replaceForbiddenSubProcessVerbs(repairClippedSubProcessEndings(out));
+    out = compressSubProcessNaturally(out, { dmt, maxLength });
+    // 压缩后再做一次残词与禁词复检，防止拼接重新生成“核查”等子串
+    out = replaceForbiddenSubProcessVerbs(repairClippedSubProcessEndings(out));
+    if (out.length > maxLength) {
+        out = compressSubProcessNaturally(out, { dmt, maxLength });
+        out = replaceForbiddenSubProcessVerbs(out);
+    }
+    return out;
+}
+
+function mergeOverlapShort(prefix, suffix) {
+    const left = String(prefix || '');
+    const right = String(suffix || '');
+    if (!left) return right;
+    if (!right) return left;
+    if (right.startsWith(left)) return right;
+    if (left.endsWith(right)) return left;
+    const maxOverlap = Math.min(left.length, right.length);
+    for (let k = maxOverlap; k >= 1; k -= 1) {
+        if (left.slice(-k) === right.slice(0, k)) {
+            return left + right.slice(k);
+        }
+    }
+    return left + right;
+}
+
+function extractDistinctProcessTags(processName) {
+    const clean = String(processName || '')
+        .normalize('NFKC')
+        .replace(/^\[[^\]]+\]\s*/, '')
+        .replace(/^\d+(?:\.\d+)*[.、\s]*/, '')
+        .trim();
+    if (!clean) return [];
+
+    const tags = [];
+    const pushTag = (tag) => {
+        const cleanTag = replaceForbiddenSubProcessVerbs(String(tag || '').trim());
+        if (cleanTag.length >= 2 && !tags.includes(cleanTag)) tags.push(cleanTag);
+    };
+
+    const strippedLeadVerb = clean.replace(/^(?:定时|自动|人工触发|人工|手动|批量)?(?:新增|创建|新建|修改|编辑|更新|删除|作废|查询|查看|检索|导出|导入|审批|审核|驳回|派发|派单|受理|归档|关闭|取消|生成|重算|同步|推送|执行|回填|发布|启用|停用)/, '');
+    if (strippedLeadVerb.length >= 2) {
+        pushTag(strippedLeadVerb.slice(0, 2));
+        pushTag(strippedLeadVerb.slice(0, 4));
+        if (strippedLeadVerb.length >= 4) pushTag(strippedLeadVerb.slice(-2));
+        if (strippedLeadVerb.length >= 5) pushTag(strippedLeadVerb.slice(-4));
+    }
+    pushTag(clean.slice(0, 2));
+    pushTag(clean.slice(0, 4));
+    if (clean.length >= 4) pushTag(clean.slice(-3));
+    return tags;
+}
+
+function disambiguateSubProcessDesc(desc, processName, existingSet, { dmt = '', maxLength = 15 } = {}) {
+    const base = sanitizeSubProcessDesc(desc, { dmt, processName, maxLength });
+    if (!base) return base;
+    if (!existingSet || !existingSet.has(base.toLowerCase())) return base;
+
+    const verbMatch = base.match(COSMIC_LEADING_SUBPROCESS_VERB_RE);
+    const verb = verbMatch ? verbMatch[1] : (DMT_DEFAULT_VERBS[dmt] || '');
+    const rest = verbMatch ? base.slice(verb.length) : base;
+    const tailMatch = rest.match(COMPLETE_TAIL_NOUN_RE);
+    const tail = tailMatch ? normalizeTailNoun(tailMatch[1]) : (DMT_SUFFIX_CANDIDATES[dmt]?.[0] || '');
+    const core = tailMatch ? rest.slice(0, rest.length - tailMatch[1].length) : rest;
+
+    const tags = extractDistinctProcessTags(processName);
+    const tailPool = DMT_SUFFIX_CANDIDATES[dmt] || ['数据', '记录', '明细', '结果', '状态'];
+
+    // 策略1：用功能过程里的区分词替换或前置到核心词，并严格控制在 maxLength 内
+    for (const tag of tags) {
+        const mergedRest = mergeOverlapShort(tag, rest);
+        const candidates = [
+            `${verb}${mergedRest}`,
+            `${verb}${mergeOverlapShort(tag, core)}${tail}`,
+            `${verb}${tag}${tail}`,
+        ];
+        for (const rawCandidate of candidates) {
+            const cleaned = sanitizeSubProcessDesc(rawCandidate, { dmt, processName, maxLength });
+            if (cleaned && !existingSet.has(cleaned.toLowerCase())) return cleaned;
+        }
+    }
+
+    // 策略2：替换词尾为同 DMT 语义完整的 2 字名词（同时叠加区分词）
+    for (const altTail of tailPool) {
+        for (const tag of ['', ...tags]) {
+            const candidateCore = tag ? mergeOverlapShort(tag, core) : core;
+            const cleaned = sanitizeSubProcessDesc(`${verb}${candidateCore}${altTail}`, { dmt, processName, maxLength });
+            if (cleaned && !existingSet.has(cleaned.toLowerCase())) return cleaned;
+        }
+    }
+
+    // 策略3：更换同义动作前缀（仍遵守 COSMIC 数据移动语义）
+    const altVerbs = {
+        E: ['接收', '触发', '提交'],
+        R: ['读取', '检索', '获取'],
+        W: ['保存', '写入', '更新', '记录'],
+        X: ['返回', '呈现', '输出'],
+    }[dmt] || ['处理'];
+    for (const altVerb of altVerbs) {
+        for (const altTail of tailPool) {
+            for (const tag of ['', ...tags]) {
+                const candidateCore = tag ? mergeOverlapShort(tag, core) : core;
+                const cleaned = sanitizeSubProcessDesc(`${altVerb}${candidateCore}${altTail}`, { dmt, processName, maxLength });
+                if (cleaned && !existingSet.has(cleaned.toLowerCase())) return cleaned;
+            }
+        }
+    }
+
+    return base;
+}
+
+function splitAttributeTokens(attrText) {
+    const raw = String(attrText || '').normalize('NFKC').trim();
+    if (!raw || raw === '待补充') return [];
+    const seen = new Set();
+    const tokens = [];
+    for (const part of raw.split(/[、,，;；/｜|]+/)) {
+        const token = part.trim();
+        if (!token || token === '待补充') continue;
+        const key = token.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        tokens.push(token);
+    }
+    return tokens;
+}
+
+function normalizeDataAttributes(attrText, { dmt = '', minCount = 4 } = {}) {
+    const tokens = splitAttributeTokens(attrText);
+    if (tokens.length < minCount) {
+        const fallbacks = DMT_FALLBACK_ATTRIBUTES[dmt] || DMT_FALLBACK_ATTRIBUTES.R;
+        const seen = new Set(tokens.map(item => item.toLowerCase()));
+        for (const field of fallbacks) {
+            if (tokens.length >= minCount) break;
+            if (!seen.has(field.toLowerCase())) {
+                tokens.push(field);
+                seen.add(field.toLowerCase());
+            }
+        }
+    }
+    return tokens.join('、');
+}
+
+function normalizeFunctionalUserText(triggerEvent, functionalUser) {
+    const trigger = String(triggerEvent || '').trim();
+    const user = String(functionalUser || '').trim();
+    if (!user) return user;
+    const match = user.match(/^发起者[：:]\s*(.+?)\s+接收者[：:]\s*(.+)$/);
+    if (!match) return user;
+    const initiator = match[1].trim();
+    const receiver = match[2].trim();
+    if (trigger === '时钟触发') {
+        if (/^(?:本)?系统$/.test(initiator) && /^(?:本)?系统$/.test(receiver)) {
+            return '发起者：定时触发器 接收者：本系统';
+        }
+        if (/^(?:定时触发器|定时调度器|调度器)$/.test(initiator) && receiver === '系统') {
+            return `发起者：${initiator} 接收者：本系统`;
+        }
+    } else if (trigger === '用户触发') {
+        if (initiator && !/^(?:本)?系统$|定时|调度|外部/.test(initiator) && /^(?:本)?系统$/.test(receiver)) {
+            return `发起者：${initiator} 接收者：${initiator}`;
+        }
+    } else if (trigger === '接口调用触发') {
+        if (initiator && receiver === '系统') {
+            return `发起者：${initiator} 接收者：本系统`;
+        }
+    }
+    return user;
+}
+
+function groupRowsByCosmicProcess(tableData = []) {
+    const groups = [];
+    let current = null;
+    for (let index = 0; index < tableData.length; index += 1) {
+        const row = tableData[index] || {};
+        if (row.dataMovementType === 'E' && row.functionalProcess) {
+            current = {
+                processName: String(row.functionalProcess).trim(),
+                startIndex: index,
+                rows: [{ row, index }],
+            };
+            groups.push(current);
+        } else if (current) {
+            current.rows.push({ row, index });
+        } else {
+            groups.push({
+                processName: String(row.functionalProcess || '').trim(),
+                startIndex: index,
+                rows: [{ row, index }],
+                orphan: true,
+            });
+        }
+    }
+    return groups;
+}
+
+function auditCosmicTableQuality(tableData = [], { useEnhancedExperience = false } = {}) {
+    const rows = Array.isArray(tableData) ? tableData : [];
+    const groups = groupRowsByCosmicProcess(rows);
+    const movementCounts = { E: 0, R: 0, W: 0, X: 0 };
+    const patternBreakdown = {
+        ERWX: 0,
+        ERRWX: 0,
+        ERWWX: 0,
+        ERX: 0,
+        EWX: 0,
+        ERW: 0,
+        OTHER: 0,
+    };
+
+    const invalidSequenceProcesses = [];
+    const overlongSubProcesses = [];
+    const forbiddenVerbSubProcesses = [];
+    const clippedEndingSubProcesses = [];
+    const insufficientAttributeRows = [];
+    const uiJargonProcesses = [];
+    const compoundProcesses = [];
+
+    const procSeen = new Set();
+    const duplicateProcessNames = [];
+    const subSeen = new Set();
+    const duplicateSubProcessDescs = [];
+    const dgSeen = new Set();
+    const duplicateDataGroups = [];
+    const attrSeen = new Set();
+    const duplicateDataAttributes = [];
+
+    const validSeqRe = useEnhancedExperience
+        ? /^E(?:R{1,2}W{0,2}|R{0,2}W{1,2})X?$/
+        : /^ER{1,2}W{1,2}X$/;
+
+    for (const group of groups) {
+        const procName = group.processName;
+        const seq = group.rows.map(item => String(item.row.dataMovementType || '').toUpperCase()).join('');
+
+        if (!group.orphan && procName) {
+            const procKey = procName.toLowerCase();
+            if (procSeen.has(procKey)) duplicateProcessNames.push(procName);
+            else procSeen.add(procKey);
+
+            if (COSMIC_UI_JARGON_RE.test(procName) || isPureUiMicroInteractionName(procName)) {
+                uiJargonProcesses.push(procName);
+            }
+            if (hasCompoundProcessConjunction(procName)) {
+                compoundProcesses.push(procName);
+            }
+        }
+
+        if (Object.prototype.hasOwnProperty.call(patternBreakdown, seq)) {
+            patternBreakdown[seq] += 1;
+        } else {
+            patternBreakdown.OTHER += 1;
+        }
+
+        if (group.orphan || group.rows.length > 5 || !validSeqRe.test(seq)) {
+            invalidSequenceProcesses.push({
+                processName: procName || `第${group.startIndex + 1}行孤立项`,
+                sequence: seq,
+                rowCount: group.rows.length,
+            });
+        }
+
+        for (const { row, index } of group.rows) {
+            const dmt = String(row.dataMovementType || '').toUpperCase();
+            if (Object.prototype.hasOwnProperty.call(movementCounts, dmt)) {
+                movementCounts[dmt] += 1;
+            }
+            const sub = String(row.subProcessDesc || '').trim();
+            const dg = String(row.dataGroup || '').trim();
+            const attr = String(row.dataAttributes || '').trim();
+
+            if (sub.length > 15) {
+                overlongSubProcesses.push({ rowIndex: index, processName: procName, subProcessDesc: sub, length: sub.length });
+            }
+            if (COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE.test(sub)) {
+                forbiddenVerbSubProcesses.push({ rowIndex: index, processName: procName, subProcessDesc: sub });
+            }
+            if (COSMIC_CLIPPED_ENDING_RE.test(sub)) {
+                clippedEndingSubProcesses.push({ rowIndex: index, processName: procName, subProcessDesc: sub });
+            }
+            if (sub) {
+                const subKey = sub.toLowerCase();
+                if (subSeen.has(subKey)) duplicateSubProcessDescs.push(sub);
+                else subSeen.add(subKey);
+            }
+            if (dg && dg !== '待补充') {
+                const dgKey = dg.toLowerCase();
+                if (dgSeen.has(dgKey)) duplicateDataGroups.push(dg);
+                else dgSeen.add(dgKey);
+            }
+            const attrTokens = splitAttributeTokens(attr);
+            if (attrTokens.length < 4) {
+                insufficientAttributeRows.push({ rowIndex: index, processName: procName, count: attrTokens.length });
+            }
+            if (attr && attr !== '待补充') {
+                const attrKey = attr.toLowerCase();
+                if (attrSeen.has(attrKey)) duplicateDataAttributes.push(attr);
+                else attrSeen.add(attrKey);
+            }
+        }
+    }
+
+    const processCount = groups.filter(g => !g.orphan && g.processName).length;
+    const cfpTotal = rows.length;
+    const avgCfp = processCount > 0 ? Number((cfpTotal / processCount).toFixed(2)) : 0;
+    const fiveCfpRuleOrDualWriteCount = patternBreakdown.ERRWX + patternBreakdown.ERWWX;
+
+    let penalty = 0;
+    penalty += invalidSequenceProcesses.length * 10;
+    penalty += forbiddenVerbSubProcesses.length * 6;
+    penalty += overlongSubProcesses.length * 3;
+    penalty += clippedEndingSubProcesses.length * 5;
+    penalty += insufficientAttributeRows.length * 2;
+    penalty += uiJargonProcesses.length * 4;
+    penalty += compoundProcesses.length * 4;
+    penalty += duplicateProcessNames.length * 8;
+    penalty += duplicateSubProcessDescs.length * 4;
+    penalty += duplicateDataGroups.length * 3;
+    penalty += duplicateDataAttributes.length * 2;
+    const score = rows.length === 0 ? 100 : Math.max(0, 100 - penalty);
+
+    const passed = (
+        invalidSequenceProcesses.length === 0
+        && overlongSubProcesses.length === 0
+        && forbiddenVerbSubProcesses.length === 0
+        && clippedEndingSubProcesses.length === 0
+        && insufficientAttributeRows.length === 0
+        && duplicateProcessNames.length === 0
+        && duplicateSubProcessDescs.length === 0
+        && duplicateDataGroups.length === 0
+        && duplicateDataAttributes.length === 0
+    );
+
+    const summary = [];
+    if (invalidSequenceProcesses.length) summary.push(`${invalidSequenceProcesses.length}个过程数据移动序列异常或超5条`);
+    if (forbiddenVerbSubProcesses.length) summary.push(`${forbiddenVerbSubProcesses.length}条子过程含禁词`);
+    if (overlongSubProcesses.length) summary.push(`${overlongSubProcesses.length}条子过程超过15字`);
+    if (clippedEndingSubProcesses.length) summary.push(`${clippedEndingSubProcesses.length}条子过程存在半截残词`);
+    if (insufficientAttributeRows.length) summary.push(`${insufficientAttributeRows.length}行数据属性少于4个`);
+    if (uiJargonProcesses.length) summary.push(`${uiJargonProcesses.length}个过程名含界面样式词`);
+    if (compoundProcesses.length) summary.push(`${compoundProcesses.length}个过程名存在并列复合动作`);
+    const totalDup = duplicateProcessNames.length + duplicateSubProcessDescs.length + duplicateDataGroups.length + duplicateDataAttributes.length;
+    if (totalDup) summary.push(`四维唯一性存在${totalDup}处重复`);
+
+    return {
+        processCount,
+        cfpTotal,
+        avgCfp,
+        movementCounts,
+        patternBreakdown,
+        fiveCfpRuleOrDualWriteCount,
+        score,
+        passed,
+        summary,
+        violations: {
+            invalidSequenceProcesses,
+            overlongSubProcesses,
+            forbiddenVerbSubProcesses,
+            clippedEndingSubProcesses,
+            insufficientAttributeRows,
+            uiJargonProcesses,
+            compoundProcesses,
+            duplicateProcessNames: [...new Set(duplicateProcessNames)],
+            duplicateSubProcessDescs: [...new Set(duplicateSubProcessDescs)],
+            duplicateDataGroups: [...new Set(duplicateDataGroups)],
+            duplicateDataAttributes: [...new Set(duplicateDataAttributes)],
+        },
+    };
+}
+
+function sanitizeCosmicTableData(tableData = [], {
+    useEnhancedExperience = false,
+    ensureMinAttributes = true,
+    normalizeUsers = true,
+} = {}) {
+    if (!Array.isArray(tableData) || tableData.length === 0) {
+        return {
+            tableData: [],
+            diagnostics: {
+                ...auditCosmicTableQuality([], { useEnhancedExperience }),
+                repairs: {
+                    sanitizedSubProcessCount: 0,
+                    fixedForbiddenVerbCount: 0,
+                    fixedClippedWordCount: 0,
+                    compressedOverlongCount: 0,
+                    enrichedAttributeRowCount: 0,
+                    dedupedSubProcessCount: 0,
+                    dedupedDataGroupCount: 0,
+                    dedupedDataAttrCount: 0,
+                    normalizedUserCount: 0,
+                },
+            },
+        };
+    }
+
+    const repairs = {
+        sanitizedSubProcessCount: 0,
+        fixedForbiddenVerbCount: 0,
+        fixedClippedWordCount: 0,
+        compressedOverlongCount: 0,
+        enrichedAttributeRowCount: 0,
+        dedupedSubProcessCount: 0,
+        dedupedDataGroupCount: 0,
+        dedupedDataAttrCount: 0,
+        normalizedUserCount: 0,
+    };
+
+    let currentProcess = '';
+    const subSeen = new Set();
+    const dgSeen = new Set();
+    const attrSeen = new Set();
+
+    const cleanedRows = tableData.map((origRow) => {
+        const row = { ...origRow };
+        const dmt = String(row.dataMovementType || '').toUpperCase().trim();
+        if (dmt === 'E' && row.functionalProcess) {
+            currentProcess = String(row.functionalProcess).trim();
+        }
+
+        if (normalizeUsers && dmt === 'E' && row.functionalUser) {
+            const normalizedUser = normalizeFunctionalUserText(row.triggerEvent, row.functionalUser);
+            if (normalizedUser !== row.functionalUser) {
+                row.functionalUser = normalizedUser;
+                repairs.normalizedUserCount += 1;
+            }
+        }
+
+        // 1. 子过程描述净化：禁词（含审核查阅/查询陷阱）+ 残词修复 + <=15字自然压缩 + 全局去重
+        const origSub = String(row.subProcessDesc || '').trim();
+        const hadForbidden = COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE.test(origSub);
+        const hadClipped = COSMIC_CLIPPED_ENDING_RE.test(origSub);
+        const hadOverlong = origSub.length > 15;
+
+        let nextSub = sanitizeSubProcessDesc(origSub, { dmt, processName: currentProcess, maxLength: 15 });
+        if (nextSub && subSeen.has(nextSub.toLowerCase())) {
+            const disambiguated = disambiguateSubProcessDesc(nextSub, currentProcess, subSeen, { dmt, maxLength: 15 });
+            if (disambiguated !== nextSub) {
+                nextSub = disambiguated;
+                repairs.dedupedSubProcessCount += 1;
+            }
+        }
+        if (nextSub) subSeen.add(nextSub.toLowerCase());
+        if (nextSub !== origSub) {
+            row.subProcessDesc = nextSub;
+            repairs.sanitizedSubProcessCount += 1;
+            if (hadForbidden && !COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE.test(nextSub)) repairs.fixedForbiddenVerbCount += 1;
+            if (hadClipped && !COSMIC_CLIPPED_ENDING_RE.test(nextSub)) repairs.fixedClippedWordCount += 1;
+            if (hadOverlong && nextSub.length <= 15) repairs.compressedOverlongCount += 1;
+        }
+
+        // 2. 数据属性规范化（顿号分隔 + >=4个中文字段 + 全局唯一）
+        const origAttr = String(row.dataAttributes || '').trim();
+        let nextAttr = ensureMinAttributes
+            ? normalizeDataAttributes(origAttr, { dmt, minCount: 4 })
+            : splitAttributeTokens(origAttr).join('、') || origAttr;
+        if (nextAttr && nextAttr !== origAttr) {
+            repairs.enrichedAttributeRowCount += 1;
+        }
+        if (nextAttr && nextAttr !== '待补充' && attrSeen.has(nextAttr.toLowerCase())) {
+            const tags = extractDistinctProcessTags(currentProcess);
+            const extraPool = [
+                ...(tags.length ? [`${tags[0]}标识`, `${tags[0]}时间`, `${tags[0]}状态`] : []),
+                ...(DMT_FALLBACK_ATTRIBUTES[dmt] || DMT_FALLBACK_ATTRIBUTES.R),
+                '业务流水号',
+                '操作备注',
+            ];
+            const existingTokens = new Set(splitAttributeTokens(nextAttr).map(t => t.toLowerCase()));
+            for (const candidateField of extraPool) {
+                if (existingTokens.has(candidateField.toLowerCase())) continue;
+                const candidateAttr = `${nextAttr}、${candidateField}`;
+                if (!attrSeen.has(candidateAttr.toLowerCase())) {
+                    nextAttr = candidateAttr;
+                    repairs.dedupedDataAttrCount += 1;
+                    break;
+                }
+            }
+        }
+        if (nextAttr && nextAttr !== '待补充') attrSeen.add(nextAttr.toLowerCase());
+        row.dataAttributes = nextAttr;
+
+        // 3. 数据组全局唯一兜底（仅处理净化后仍有碰撞的场景）
+        let nextDg = String(row.dataGroup || '').trim();
+        if (nextDg && nextDg !== '待补充') {
+            if (dgSeen.has(nextDg.toLowerCase())) {
+                const tags = extractDistinctProcessTags(currentProcess);
+                const suffixes = ['明细', '状态', '记录', '结果', '副本'];
+                let resolved = nextDg;
+                for (const tag of tags) {
+                    const candidate = mergeOverlapShort(tag, nextDg);
+                    if (!dgSeen.has(candidate.toLowerCase())) {
+                        resolved = candidate;
+                        break;
+                    }
+                }
+                if (resolved === nextDg) {
+                    for (const suf of suffixes) {
+                        const candidate = /表$/.test(nextDg)
+                            ? nextDg.replace(/表$/, `${suf}表`)
+                            : `${nextDg}${suf}`;
+                        if (!dgSeen.has(candidate.toLowerCase())) {
+                            resolved = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (resolved !== nextDg) {
+                    nextDg = resolved;
+                    repairs.dedupedDataGroupCount += 1;
+                }
+            }
+            dgSeen.add(nextDg.toLowerCase());
+            row.dataGroup = nextDg;
+        }
+
+        return row;
+    });
+
+    const audit = auditCosmicTableQuality(cleanedRows, { useEnhancedExperience });
+    return {
+        tableData: cleanedRows,
+        diagnostics: {
+            ...audit,
+            repairs,
+        },
+    };
+}
+
 module.exports = {
+    COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE,
+    COSMIC_CLIPPED_ENDING_RE,
+    COSMIC_UI_JARGON_RE,
     canonicalFunctionNameKey,
     chapterHeadingKey,
     isBoilerplateIntro,
     isReferenceOnlyChapterTitle,
     keepLastDuplicateHeadingPositions,
     orderCosmicTableData,
+    stripUiJargonFromProcessName,
+    isPureUiMicroInteractionName,
+    hasCompoundProcessConjunction,
+    sanitizeSubProcessDesc,
+    disambiguateSubProcessDesc,
+    normalizeDataAttributes,
+    auditCosmicTableQuality,
+    sanitizeCosmicTableData,
 };

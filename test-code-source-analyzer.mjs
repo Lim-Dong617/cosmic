@@ -126,4 +126,38 @@ assert.ok(codeSourceRoute.includes("model: 'deepseek-v4-pro'"));
 assert.ok(codeSourceRoute.includes('VOLCENGINE_API_KEY'));
 assert.ok(codeSourceRoute.includes('modelName: codeAnalysisModel'));
 
+// HTML 入口脚本加载顺序与未挂载遗留脚本识别 + 去 UI 化过程名规范化
+const prototypeZip = new JSZip();
+prototypeZip.file('index.html', `
+    <html><body>
+        <script src="js/core.js"></script>
+        <script src="js/pool-workbench.js"></script>
+    </body></html>
+`);
+prototypeZip.file('js/core.js', 'window.App = {};');
+prototypeZip.file('js/pool-workbench.js', 'window.renderPool = () => "live";');
+prototypeZip.file('js/legacy-pool.js', 'window.renderPool = () => "dead legacy";');
+
+const protoArtifact = await extractSourceArtifact(
+    await prototypeZip.generateAsync({ type: 'nodebuffer' }),
+    'prototype.zip'
+);
+assert.deepEqual(protoArtifact.scriptActivity.loadedScripts, ['js/core.js', 'js/pool-workbench.js']);
+assert.deepEqual(protoArtifact.scriptActivity.unreferencedScripts, ['js/legacy-pool.js']);
+assert.ok(protoArtifact.text.includes('入口脚本加载顺序与活跃度提示'));
+assert.ok(protoArtifact.text.includes('js/pool-workbench.js [已挂载活跃脚本]'));
+assert.ok(protoArtifact.text.includes('js/legacy-pool.js [未挂载疑似遗留脚本]'));
+
+const cleanedUiPayload = normalizeAnalysisPayload({
+    systemName: '调度系统',
+    functions: [
+        { functionName: '查询18列分页调度清单', triggerEvent: '用户触发', functionalUser: '发起者：用户 接收者：用户' },
+        { functionName: '展示顶部六项指标卡', triggerEvent: '用户触发', functionalUser: '发起者：用户 接收者：用户' }
+    ]
+});
+assert.deepEqual(
+    cleanedUiPayload.functions.map(f => f.functionName),
+    ['查询调度清单', '查询指标统计结果']
+);
+
 console.log('code source analyzer tests passed');

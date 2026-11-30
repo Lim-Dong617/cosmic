@@ -78,6 +78,18 @@ function actorFromFunctionalUser(functionalUser) {
     return match ? match[1] : (text.split(/\s+/)[0] || '用户');
 }
 
+function buildFunctionalUserRequirement(actor, processName) {
+    const cleanActor = String(actor || '').trim();
+    const cleanProcess = String(processName || '').trim();
+    if (!cleanActor) return cleanProcess;
+    if (!cleanProcess) return cleanActor;
+    if (cleanProcess.startsWith(cleanActor)) return cleanProcess;
+    if (/定时/.test(cleanActor) && cleanProcess.startsWith('定时')) {
+        return `${cleanActor}${cleanProcess.slice(2)}`;
+    }
+    return `${cleanActor}${cleanProcess}`;
+}
+
 function fillDataValidations(worksheet, startRow, endRow) {
     for (let row = startRow; row <= endRow; row++) {
         worksheet.getCell(row, 11).dataValidation = {
@@ -173,7 +185,7 @@ function buildTemplateRows(tableData, documentName) {
         const process = row.functionalProcess || currentProcess || '';
         const functionalUser = row.functionalUser || currentFunctionalUser || '';
         const requirementActor = actorFromFunctionalUser(functionalUser);
-        const requirement = `${requirementActor}${process}`;
+        const requirement = buildFunctionalUserRequirement(requirementActor, process);
 
         const output = [
             '',
@@ -202,9 +214,8 @@ function buildTemplateRows(tableData, documentName) {
 
 function mergeTemplateRegions(worksheet, dataRows, firstRow, lastRow) {
     safeMerge(worksheet, firstRow, 2, lastRow);
-    safeMerge(worksheet, firstRow, 3, lastRow);
 
-    for (const col of [4, 5]) {
+    for (const col of [3, 4, 5]) {
         let start = firstRow;
         let current = worksheet.getCell(firstRow, col).value || '';
         for (let row = firstRow + 1; row <= lastRow + 1; row++) {

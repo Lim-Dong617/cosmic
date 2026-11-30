@@ -21,7 +21,9 @@ import {
     isReferenceOnlyChapterTitle,
     normalizeProcessOrderKey,
     orderCosmicTableData,
-    allocateQuantityPlanToChapters
+    allocateQuantityPlanToChapters,
+    disambiguateSubProcessDesc,
+    auditCosmicTableQuality
 } from './cosmic-quality';
 import {
     completedFunctionNames,
@@ -1405,11 +1407,13 @@ function App({ user, token, onLogout }) {
                 existingDataGroups.set((result[i].dataGroup || dg).toLowerCase(), processName);
             }
 
-            // 检查子过程描述是否与已有数据冲突
+            // 检查子过程描述是否与已有数据冲突（≤15字且无禁词/残词安全去重）
             const desc = result[i].subProcessDesc?.trim();
             if (desc && allDescNames.has(desc.toLowerCase())) {
-                const prefixMatch = desc.match(/^(接收|读取|保存|更新|返回|呈现|记录|检索|获取|查询|写入|删除|批量)/);
-                const newName = makeUniqueName(desc, processName, allDescNames, prefixMatch ? prefixMatch[1] : null);
+                const newName = disambiguateSubProcessDesc(desc, processName, allDescNames, {
+                    dmt: result[i].dataMovementType || '',
+                    maxLength: 15
+                });
                 if (newName !== desc) {
                     result[i] = { ...result[i], subProcessDesc: newName };
                 }
@@ -1453,7 +1457,7 @@ function App({ user, token, onLogout }) {
                 verifyDgSet.add(result[i].dataGroup.trim().toLowerCase());
             }
 
-            // 子过程描述验证
+            // 子过程描述验证（≤15字且无禁词/残词安全去重）
             const verifyDescSet = new Set();
             for (let i = 0; i < existing.length; i++) {
                 const d = existing[i].subProcessDesc?.trim()?.toLowerCase();
@@ -1463,7 +1467,10 @@ function App({ user, token, onLogout }) {
                 const d = result[i].subProcessDesc?.trim()?.toLowerCase();
                 if (!d) continue;
                 if (verifyDescSet.has(d)) {
-                    const newName = makeUniqueName(result[i].subProcessDesc, rowProcessMap[newStartIdx + i], verifyDescSet);
+                    const newName = disambiguateSubProcessDesc(result[i].subProcessDesc, rowProcessMap[newStartIdx + i], verifyDescSet, {
+                        dmt: result[i].dataMovementType || '',
+                        maxLength: 15
+                    });
                     result[i] = { ...result[i], subProcessDesc: newName };
                     hasdup = true;
                 }
@@ -5414,6 +5421,33 @@ function App({ user, token, onLogout }) {
                                                     {tableData.filter(r => r.dataMovementType === dmt).length}
                                                 </div>
                                             ))}
+                                            <div className="table-stat" style={{ borderLeft: '1px solid var(--border-subtle)', paddingLeft: 12, marginLeft: 4 }}>
+                                                {(() => {
+                                                    const qa = auditCosmicTableQuality(tableData, { useEnhancedExperience: useEnhancedCosmicExperience });
+                                                    const badgeColor = qa.passed ? '#10b981' : '#f59e0b';
+                                                    const badgeBg = qa.passed ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.14)';
+                                                    const tooltip = qa.issues.length
+                                                        ? `质检发现：${qa.issues.join('；')}`
+                                                        : `全部通过（ERRWX:${qa.patternBreakdown.ERRWX} / ERWWX:${qa.patternBreakdown.ERWWX} / ERWX:${qa.patternBreakdown.ERWX}）`;
+                                                    return (
+                                                        <span
+                                                            title={tooltip}
+                                                            style={{
+                                                                fontSize: 11,
+                                                                padding: '2px 8px',
+                                                                borderRadius: 10,
+                                                                background: badgeBg,
+                                                                color: badgeColor,
+                                                                fontWeight: 600,
+                                                                whiteSpace: 'nowrap',
+                                                                cursor: 'default'
+                                                            }}
+                                                        >
+                                                            {qa.passed ? '✓' : '⚠'} 质检 {qa.score}分 · 均CFP {qa.avgCfp}{qa.fiveCfpCount > 0 ? ` · 5-CFP ${qa.fiveCfpCount}项` : ''}
+                                                        </span>
+                                                    );
+                                                })()}
+                                            </div>
                                             <div className="table-stat" style={{ borderLeft: '1px solid var(--border-subtle)', paddingLeft: 12, marginLeft: 4 }}>
                                                 {(() => {
                                                     const triggers = {};
