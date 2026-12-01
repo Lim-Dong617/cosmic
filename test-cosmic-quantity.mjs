@@ -7,7 +7,12 @@ const require = createRequire(import.meta.url);
 const extraction = require('./server/cosmic-extraction');
 const prompts = require('./server/prompts');
 const { isV4CosmicModel } = require('./server/cosmic-model-profile');
-const { canonicalFunctionNameKey } = require('./server/cosmic-quality');
+const {
+    canonicalFunctionNameKey,
+    estimateTargetProcessCountFromCfp,
+    filterAndCleanQuantityFunctions,
+    selectHighPriorityFunctions
+} = require('./server/cosmic-quality');
 const { isTruncatedFinishReason } = require('./server/document-understanding');
 
 const record = (name, { trigger = '用户触发', user = '发起者：用户 接收者：用户', desc = `${name}并返回业务结果` } = {}) => (
@@ -91,6 +96,9 @@ function createQuantityHarness(callAIWithRetry) {
         qualifyFunctionNames: functions => functions,
         extractFunctionsFromText,
         dedupeFunctionsByName,
+        estimateTargetProcessCountFromCfp,
+        filterAndCleanQuantityFunctions,
+        selectHighPriorityFunctions,
         buildFunctionListText: extraction.functionListText,
         callAIWithRetry
     });
@@ -263,6 +271,83 @@ function createQuantityHarness(callAIWithRetry) {
             { functionName: '查询中兴基站告警列表', triggerEvent: '用户触发', functionalUser: '发起者：用户 接收者：用户' }
         ], '2.1 华为基站告警管理').map(f => f.functionName)],
         ['查询华为基站告警列表', '查询华为基站告警列表', '查询中兴基站告警列表']
+    );
+}
+
+// 6. 精确目标模式同样强制开启语义去重 + 过滤纯界面微交互 + 净化界面词，严禁靠同义改名或微交互凑数。
+{
+    let round = 0;
+    const harness = createQuantityHarness(async () => {
+        round += 1;
+        if (round === 1) {
+            return completion([
+                record('新增调度工单'),
+                record('创建调度工单'), // 同义重复，必须拦截
+                record('点击按钮'), // 纯界面微交互，必须过滤
+                record('查看18列分页调度工单清单弹窗') // 界面词必须净化
+            ].join('\n\n'));
+        }
+        return completion('无新增功能过程');
+    });
+
+    const result = await harness.execute({
+        documentContent: '调度工单管理支持新增调度工单与查看调度工单清单。',
+        chapterName: '4 调度工单管理',
+        extractionMode: 'quantity',
+        targetCount: 10,
+        quantityMaximize: false,
+        userConfig: { model: 'deepseek-v4-pro-ga-260813' }
+    });
+
+    const names = result.functions.map(f => f.functionName);
+    assert.equal(names.length, 2, `must stop at genuine capacity (2), got ${names.join(', ')}`);
+    assert.ok(names.includes('新增调度工单'));
+    assert.ok(!names.includes('创建调度工单'), 'exact target mode must still drop synonym duplicates');
+    assert.ok(!names.includes('点击按钮'), 'exact target mode must drop UI micro-interactions');
+    assert.ok(names.every(n => !/(18列|分页|弹窗)/.test(n)), `UI jargon must be stripped: ${names.join(', ')}`);
+    assert.equal(result.countDiagnostics.exhaustedByDocument, true, 'must trigger document capacity circuit breaker');
+    assert.equal(result.countDiagnostics.qualityGuardrails.semanticDedupe, true);
+    assert.equal(result.countDiagnostics.qualityGuardrails.droppedUiCount, 1);
+    assert.equal(result.countDiagnostics.qualityGuardrails.cleanedNameCount, 1);
+}
+
+// 7. 超量裁剪必须按业务主干优先级并兼顾全文区段，绝不粗暴砍掉文档后半段核心功能。
+{
+    const candidates = [
+        { functionName: '暂存工单草稿', triggerEvent: '用户触发' },
+        { functionName: '查看工单提示说明', triggerEvent: '用户触发' },
+        { functionName: '新增调度工单', triggerEvent: '用户触发' },
+        { functionName: '修改调度工单', triggerEvent: '用户触发' },
+        { functionName: '查看工单预览详情', triggerEvent: '用户触发' },
+        { functionName: '审核调度工单', triggerEvent: '用户触发' },
+        { functionName: '驳回调度工单', triggerEvent: '用户触发' },
+        { functionName: '查看工单日志说明页', triggerEvent: '用户触发' },
+        { functionName: '定时归档已完结工单', triggerEvent: '时钟触发' },
+        { functionName: '导出调度工单清单', triggerEvent: '用户触发' }
+    ];
+    const { functions: kept, trimmedCount } = selectHighPriorityFunctions(candidates, 6);
+    const keptNames = kept.map(item => item.functionName);
+    assert.equal(keptNames.length, 6);
+    assert.equal(trimmedCount, 4);
+    assert.ok(keptNames.includes('新增调度工单'), 'must keep core write');
+    assert.ok(keptNames.includes('定时归档已完结工单'), 'must preserve tail scheduled task instead of slicing off tail');
+    assert.ok(keptNames.includes('导出调度工单清单'), 'must preserve tail export');
+    assert.ok(!keptNames.includes('暂存工单草稿'), 'must trim draft helper first');
+    assert.ok(!keptNames.includes('查看工单提示说明'), 'must trim tooltip/help helper first');
+}
+
+// 8. 支持按目标 CFP 换算（按均 4.25 计含合规 5-CFP），且 V4 拆分提示词已对齐 5-CFP 双读/双写规则。
+{
+    assert.equal(estimateTargetProcessCountFromCfp(1029), 242);
+    assert.equal(estimateTargetProcessCountFromCfp(425), 100);
+    assert.ok(
+        prompts.SENSENOVA_V4_COSMIC_SPLIT_PROMPT.includes('E-R1-R2-W-X')
+        && prompts.SENSENOVA_V4_COSMIC_SPLIT_PROMPT.includes('E-R-W1-W2-X'),
+        'V4 split prompt must support authentic 5-CFP dual-read and dual-write rules'
+    );
+    assert.ok(
+        !prompts.SENSENOVA_V4_COSMIC_SPLIT_PROMPT.includes('一般使用 E + R + X'),
+        'V4 standard split prompt must not conflict with standard ERWX/5-CFP rules'
     );
 }
 

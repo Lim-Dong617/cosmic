@@ -88,6 +88,9 @@ const {
     stripUiJargonFromProcessName,
     sanitizeSubProcessDesc,
     disambiguateSubProcessDesc,
+    estimateTargetProcessCountFromCfp,
+    filterAndCleanQuantityFunctions,
+    selectHighPriorityFunctions,
     auditCosmicTableQuality,
     sanitizeCosmicTableData
 } = require('./cosmic-quality');
@@ -3436,6 +3439,7 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
             moduleStructure = null,
             quantityPlan = null,
             targetCount = 0,
+            targetCfp = 0,
             quantityMaximize = false,
             chunkConcurrency = 1,
             reviewPolicy = 'always'
@@ -3443,8 +3447,11 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
         if (!documentContent) {
             throw createHttpError('缺少文档内容', 400, 'MISSING_DOCUMENT');
         }
+        const effectiveTargetCount = (Number(targetCount) || 0) > 0
+            ? Math.floor(Number(targetCount))
+            : ((Number(targetCfp) || 0) > 0 ? estimateTargetProcessCountFromCfp(Number(targetCfp)) : 0);
         const maximizeQuantity = extractionMode === 'quantity' && Boolean(quantityMaximize);
-        if (extractionMode === 'quantity' && !maximizeQuantity && (Number(targetCount) || 0) <= 0) {
+        if (extractionMode === 'quantity' && !maximizeQuantity && effectiveTargetCount <= 0) {
             return {
                 success: true,
                 functionList: '',
@@ -3623,8 +3630,8 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
                 : `\n\n【三级模块脚手架】以下是文档识别到的三级模块结构，请确保每个模块的功能都被提取，不要遗漏任何模块：\n${scaffoldList}`;
         }
 
-        const strictQuantityMode = extractionMode === 'quantity' && (maximizeQuantity || Number(targetCount) > 0);
-        const requestedTarget = Number(targetCount) > 0 ? Math.max(1, Math.floor(Number(targetCount))) : null;
+        const strictQuantityMode = extractionMode === 'quantity' && (maximizeQuantity || effectiveTargetCount > 0);
+        const requestedTarget = effectiveTargetCount > 0 ? Math.max(1, effectiveTargetCount) : null;
         const isTruncated = reason => (
             typeof isTruncatedFinishReason === 'function'
                 ? isTruncatedFinishReason(reason)
@@ -3643,24 +3650,23 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
         const buildQuantityUserPrompt = (contentText, chunkTarget, chunkLabel = '') => {
             const scopePrefix = chunkLabel ? `${chapterInfo}${chunkLabel}` : chapterInfo;
             let prompt = `请从以下${scopePrefix}需求文档中提取功能过程列表：\n\n${contentText}${understandingHint}${moduleScaffoldHint}`;
-            prompt += `\n\n【数量优先执行策略】\n`;
+            prompt += `\n\n【数量优先·高质量执行策略】\n`;
             if (maximizeQuantity) {
                 prompt += chunkTarget
                     ? `- 本次策略：在严格符合文档原文业务内容的前提下，尽可能充分、细粒度地拆出所有独立功能过程（参考保底目标不少于 ${chunkTarget} 个；如文档支持更多请全部拆出，不要人为截断或少拆）。\n`
                     : `- 本次策略：在严格符合文档原文业务内容的前提下，尽可能充分、细粒度地拆出所有独立功能过程，不要人为截断或合并。\n`;
-                prompt += `- 请按八维充分细拆：每个业务对象的独立增删改查/列表/详情/启停/批量/导入/导出、流程审批与状态流转节点、不同视角的看板/报表/统计/下钻查询、指标计算/阈值检测/预警通知、定时任务、外部接口按方向与对象、规则/模板/参数/权限配置。\n`;
-                prompt += `- 严守文档边界：必须绑定文档真实出现的业务对象与业务域限定词；禁止凭空编造文档未提及的模块或系统，禁止拆出纯界面微交互（点击按钮/切Tab/翻页），禁止用同义改名凑数。\n`;
+                prompt += `- 请按八维充分细拆：每个业务对象的独立增删改查/列表/详情/启停/批量/导入/导出、流程审批与状态流转节点、四段式数据闭环（定时造数/人工重算/查询/管理）、核心算法/厂家分支、定时任务、外部接口按方向与对象、规则/模板/参数/权限配置。\n`;
+                prompt += `- 严守质量红线：必须绑定文档真实出现的业务对象与业务域限定词；禁止凭空编造文档未提及的模块或系统，禁止拆出纯界面微交互（点击按钮/切Tab/翻页/高亮/前端草稿），禁止用同义改名凑数。\n`;
             } else if (chunkTarget > 0) {
-                prompt += `- 本次目标：恰好输出 ${chunkTarget} 个功能过程，不允许上下浮动。\n`;
-                prompt += `- 如果文档可拆出的功能明显多于目标数：请筛选业务主干、核心接口、关键数据处理、主要查询统计、关键自动化任务；忽略低频、边缘、可由主流程覆盖的功能。\n`;
-                prompt += `- 如果文档可拆出的功能少于目标数：请在不虚构文档外业务的前提下，围绕文档提及的业务对象、独立CRUD（新增/修改/删除/列表/详情/导入导出）、状态流转节点、查询统计报表、定时任务、外部接口与规则配置等维度充分细拆。\n`;
-                prompt += `- 输出数量必须优先服从本次目标；发现重复项时必须从文档中选择另一项独立业务结果补位，不能直接少交。\n`;
-                prompt += `- 输出前逐项计数，确保“##功能过程”行数严格等于 ${chunkTarget}。\n`;
+                prompt += `- 本次期望目标：在严守文档真实业务边界的前提下，尽量贴近并至多输出 ${chunkTarget} 个高质量独立功能过程。\n`;
+                prompt += `- 如果文档可拆出的功能多于目标数：优先保留业务主干、核心事务写入、审批/工单流转、核心定时/算法生成、外部接口与主查询导出；主动舍弃边缘辅助功能。\n`;
+                prompt += `- 如果文档可拆出的功能少于目标数：先围绕文档真实出现的独立CRUD、状态流转节点、四段式统计闭环、多厂家/路由分支、定时任务、外部接口与规则配置充分细拆；**质量红线高于硬凑数量，若原文真实业务确不足 ${chunkTarget} 个，宁可如实少交也绝不靠同义改名、拆前端微交互或编造文档外业务硬凑**。\n`;
+                prompt += `- 输出前逐项检查业务唯一性，确保每个功能过程对应文档中真实独立的业务事务。\n`;
             }
             if (userGuidelines) {
                 prompt += `\n用户特殊要求：${userGuidelines}\n`;
             }
-            prompt += `\n【数量优先细拆提醒】\n- 禁止把同一业务对象的新增、修改、删除、查询列表、查看详情、导入导出或审批环节强行合并成一个“维护/管理xxx”功能过程。\n- 每条功能名称必须唯一并保留业务域限定词，严格忠于文档内容，不编造文档未提及的业务，也不用同义改名重复凑数。`;
+            prompt += `\n【数量优先细拆提醒】\n- 禁止把同一业务对象的新增、修改、删除、查询列表、查看详情、导入导出或审批环节强行合并成一个“维护/管理xxx”功能过程。\n- 禁止在功能名中残留列数/弹窗/指标卡等界面词，禁止用“与/和/并/及”把两个独立业务动作粘连成一条。\n- 每条功能名称必须唯一并保留业务域限定词，严格忠于文档内容，不编造文档未提及的业务，也不用同义改名重复凑数。`;
             return prompt;
         };
 
@@ -3743,16 +3749,20 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
 
         let functions = qualifyFunctionNames(extractedFunctions, chapterName, moduleStructure);
         const rawCandidateCount = functions.length;
-        // 尽多细拆模式启用语义去重，清除“新增/创建”“查询/获取”等同义重复，同时保留不同动作与不同对象；
-        // 精确目标模式只删除完全同名项，避免目标数被静默吃掉。
-        const useSemanticDedupe = !strictQuantityMode || maximizeQuantity;
-        functions = dedupeFunctionsByName(functions, { semantic: useSemanticDedupe });
+        // 质量红线：无论“尽多细拆”还是“精确目标”，一律过滤纯界面微交互、净化界面词并强制开启语义去重，绝不靠同义改名凑数。
+        const initialCleaned = filterAndCleanQuantityFunctions(functions);
+        let droppedUiCount = initialCleaned.droppedUiCount;
+        let cleanedNameCount = initialCleaned.cleanedNameCount;
+        let priorityTrimmedCount = 0;
+        let exhaustedByDocument = false;
+        const useSemanticDedupe = true;
+        functions = dedupeFunctionsByName(initialCleaned.functions, { semantic: useSemanticDedupe });
         const afterDedupeCount = functions.length;
         let reply = buildFunctionListText(functions);
         const namesAdjusted = functions.length !== extractedFunctions.length
             || functions.some((func, idx) => func.functionName !== extractedFunctions[idx]?.functionName);
         if (namesAdjusted) {
-            console.log(`🏷️ 功能过程名称整理: ${extractedFunctions.length} 个候选 → ${functions.length} 个唯一完整名称`);
+            console.log(`🏷️ 功能过程名称整理: ${extractedFunctions.length} 个候选 → ${functions.length} 个唯一高质量名称（过滤界面微交互 ${droppedUiCount} 个）`);
         }
 
         const SUPPLEMENT_ANGLES = [
@@ -3766,8 +3776,10 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
         let supplementalCandidateCount = 0;
         if (strictQuantityMode) {
             if (!maximizeQuantity && requestedTarget && functions.length > requestedTarget) {
-                console.log(`✂️ 数量优先精确裁剪: ${functions.length} → ${requestedTarget}`);
-                functions = functions.slice(0, requestedTarget);
+                const trimmed = selectHighPriorityFunctions(functions, requestedTarget);
+                priorityTrimmedCount += trimmed.trimmedCount;
+                console.log(`✂️ 数量优先按业务主干智能裁剪: ${functions.length} → ${trimmed.functions.length}（保留核心闭环与全文分布）`);
+                functions = trimmed.functions;
             }
 
             const maxSupplementRounds = 4;
@@ -3784,15 +3796,15 @@ async function executeFunctionExtraction(requestPayload, { signal, onProgress = 
                 onProgress({
                     phase: 'supplementing',
                     message: belowFloor
-                        ? `正在进行第 ${supplementAttempts} 轮深度补拆（当前 ${functions.length}/${floorTarget}，还差 ${missingCount} 个）`
+                        ? `正在进行第 ${supplementAttempts} 轮高质量深度补漏（当前 ${functions.length}/${floorTarget}，还差 ${missingCount} 个）`
                         : `正在进行第 ${supplementAttempts} 轮细粒度补漏（当前已提取 ${functions.length} 个）`
                 });
                 const existingNames = functions.map(func => func.functionName);
                 const docSlice = selectQuantityDocSlice(documentContent, supplementAttempts, 16000);
                 const supplementGoalLine = belowFloor
                     ? (maximizeQuantity
-                        ? `请为以下章节继续深挖并补充至少 ${missingCount} 个新的COSMIC功能过程（若文档支持更多请全部输出，不设上限）。`
-                        : `请为以下章节补充恰好 ${missingCount} 个新的COSMIC功能过程，使最终总数达到 ${floorTarget} 个。`)
+                        ? `请为以下章节继续深挖并补充原文真实存在但尚未提取的独立COSMIC功能过程（参考还需 ${missingCount} 个；如原文已彻底穷尽无真实遗漏，请只回复“无新增功能过程”）。`
+                        : `请为以下章节继续深挖原文真实存在但尚未提取的独立COSMIC功能过程，至多补充 ${missingCount} 个以贴近目标 ${floorTarget} 个；**质量红线高于凑数：若原文真实业务已彻底穷尽无遗漏，请只回复“无新增功能过程”，严禁编造或同义改名凑数**。`)
                     : `当前已提取 ${existingNames.length} 个功能过程。请在严格符合文档内容的前提下，围绕下方核查重点继续深挖文档中尚未覆盖或此前被粗略合并的独立功能过程，尽可能全部补齐；如果文档确实已彻底穷尽无新增，请只回复“无新增功能过程”。`;
                 const supplementPrompt = `${supplementGoalLine}
 
@@ -3809,8 +3821,8 @@ ${existingNames.map((name, index) => `${index + 1}. ${name}`).join('\n')}
 要求：
 1. 只输出本轮新增的功能过程，不要重发已有项，不要对已有项做同义改名（如“新增/创建”“查询/获取”重复）。
 2. 每项必须严格来自文档真实业务内容，并与已有项在业务对象、独立操作动作、触发事件、流程节点、接口方向、统计维度或业务结果上明确不同。
-3. 严禁编造文档未提及的外部系统或模块，严禁拆分纯界面微交互（点击按钮/切Tab/翻页）。
-4. ${belowFloor && !maximizeQuantity ? `输出前确认“##功能过程”行数恰好为 ${missingCount}。` : '如有遗漏请尽可能完整拆出，不要提前省略。'}
+3. 严禁编造文档未提及的外部系统或模块，严禁拆分纯界面微交互（点击按钮/切Tab/翻页/高亮/前端草稿）。
+4. ${belowFloor && !maximizeQuantity ? `本轮最多输出 ${missingCount} 个高质量新增项；若真实业务不足该数量请如实少交，若已彻底穷尽请直接回复“无新增功能过程”。` : '如有遗漏请尽可能完整拆出，不要提前省略；若已彻底穷尽请直接回复“无新增功能过程”。'}
 5. 严格沿用系统提示中的四行格式，不要输出解释。${userGuidelines ? `\n6. 用户特殊要求：${userGuidelines}` : ''}`;
 
                 try {
@@ -3818,29 +3830,38 @@ ${existingNames.map((name, index) => `${index + 1}. ${name}`).join('\n')}
                         { role: 'system', content: activePrompt },
                         { role: 'user', content: supplementPrompt }
                     ], {
-                        temperature: supplementAttempts === 1 ? 0.15 : 0.25,
+                        temperature: supplementAttempts === 1 ? 0.1 : 0.15,
                         maxTokens: Math.min(16000, Math.max(4000, (missingCount || 20) * 700))
                     });
-                    if (maximizeQuantity && !belowFloor && /^\s*无新增功能过程[。.]?\s*$/.test(supplementReply)) {
-                        console.log(`🧩 尽多细拆第 ${supplementAttempts} 轮确认已穷尽，停止补漏（共 ${functions.length} 个）`);
+                    if (/^\s*无新增功能过程[。.]?\s*$/.test(supplementReply)) {
+                        exhaustedByDocument = true;
+                        console.log(`🛡️ 质量熔断生效：第 ${supplementAttempts} 轮确认原文真实业务已穷尽，停止补漏（共 ${functions.length} 个）`);
                         break;
                     }
-                    const supplemental = qualifyFunctionNames(
+                    const rawSupplemental = qualifyFunctionNames(
                         extractFunctionsFromText(supplementReply),
                         chapterName,
                         moduleStructure
                     );
-                    supplementalCandidateCount += supplemental.length;
+                    const cleanedSupplemental = filterAndCleanQuantityFunctions(rawSupplemental);
+                    droppedUiCount += cleanedSupplemental.droppedUiCount;
+                    cleanedNameCount += cleanedSupplemental.cleanedNameCount;
+                    supplementalCandidateCount += rawSupplemental.length;
                     const beforeMerge = functions.length;
-                    functions = dedupeFunctionsByName([...functions, ...supplemental], { semantic: useSemanticDedupe });
-                    if (!maximizeQuantity && floorTarget > 0) {
-                        functions = functions.slice(0, floorTarget);
+                    functions = dedupeFunctionsByName([...functions, ...cleanedSupplemental.functions], { semantic: useSemanticDedupe });
+                    if (!maximizeQuantity && floorTarget > 0 && functions.length > floorTarget) {
+                        const trimmed = selectHighPriorityFunctions(functions, floorTarget);
+                        priorityTrimmedCount += trimmed.trimmedCount;
+                        functions = trimmed.functions;
                     }
                     const gained = functions.length - beforeMerge;
                     console.log(`🧩 数量补位第 ${supplementAttempts} 轮: 新增 ${gained} 个，当前 ${functions.length}${floorTarget ? `/${floorTarget}` : ''}`);
                     if (gained === 0) {
                         zeroGainStreak += 1;
-                        if (!belowFloor || zeroGainStreak >= 2) break;
+                        if (!belowFloor || zeroGainStreak >= 2) {
+                            exhaustedByDocument = true;
+                            break;
+                        }
                     } else {
                         zeroGainStreak = 0;
                         if (maximizeQuantity && !belowFloor && gained < 2) break;
@@ -3858,6 +3879,8 @@ ${existingNames.map((name, index) => `${index + 1}. ${name}`).join('\n')}
             mode: extractionMode,
             quantityMaximize: maximizeQuantity,
             target: requestedTarget,
+            targetCfp: Number(targetCfp) > 0 ? Math.floor(Number(targetCfp)) : null,
+            estimatedCfp: Math.round(functions.length * 4.25),
             chunkCount: quantityRanges.length,
             rawCandidateCount,
             afterDedupeCount,
@@ -3865,6 +3888,14 @@ ${existingNames.map((name, index) => `${index + 1}. ${name}`).join('\n')}
             supplementAttempts,
             supplementalCandidateCount,
             finalCount: functions.length,
+            exhaustedByDocument,
+            qualityGuardrails: {
+                semanticDedupe: true,
+                droppedUiCount,
+                cleanedNameCount,
+                priorityTrimmedCount,
+                exhaustedByDocument
+            },
             targetSatisfied: requestedTarget === null || (maximizeQuantity ? functions.length >= requestedTarget : functions.length === requestedTarget),
             deficit: requestedTarget === null ? 0 : Math.max(0, requestedTarget - functions.length)
         };
@@ -4810,14 +4841,14 @@ async function executeContinueAnalysis(requestPayload, { signal, onProgress = ()
 
         let userPrompt = '';
         const quantityGranularityHint = isQuantityMode
-            ? `\n【数量优先细粒度要求】在严格忠于文档真实业务内容的前提下，请将文档涉及的业务对象独立操作（新增/修改/删除/列表查询/详情查看/启停/批量/导入/导出）、流程审批节点、专题看板/统计报表/下钻查询、指标计算/阈值预警/通知推送、定时任务、外部接口按方向与对象、规则/模板/参数配置逐一拆分为独立功能过程，不要把多个独立操作笼统合并为单个“维护/管理xxx”；严禁编造文档外模块或同义改名凑数。`
+            ? `\n【数量优先·高质量要求】在严格忠于文档真实业务内容的前提下，将业务对象独立操作（新增/修改/删除/列表查询/详情查看/启停/批量/导入/导出）、流程审批节点、四段式统计闭环（定时造数/人工重算/查询/管理）、多厂家/路由分支、定时任务、外部接口按方向与对象、规则/模板/参数配置逐一拆清；对真实双源读取/双表原子写入事务优先采用合规 5-CFP（ERRWX/ERWWX，严禁超过5条）以提质增效，**严禁为了凑数量编造文档外业务、拆前端微交互或同义改名凑数；原文真实业务穷尽后直接回复"[ALL_DONE]"**。`
             : '';
         if (round === 1) {
             let guidelinesContext = userGuidelines ? `\n用户特定要求：${userGuidelines}` : '';
             const targetHint = isQuantityMode
                 ? (maximizeQuantity
-                    ? `，保底目标至少 ${effectiveTarget || 50} 个功能过程，请在符合文档内容的基础上尽可能细粒度拆出所有独立业务功能，不设上限`
-                    : `，目标约 ${effectiveTarget} 个功能过程`)
+                    ? `，保底目标参考约 ${effectiveTarget || 50} 个功能过程，请在符合文档内容的基础上尽可能细粒度拆出所有真实独立业务功能，不设上限`
+                    : `，目标上限参考约 ${effectiveTarget} 个功能过程（质量红线高于凑数，原文不足则如实少交）`)
                 : `，请完整无遗漏地提取文档中所有功能过程，数量以文档实际内容为准`;
             userPrompt = `以下是功能文档内容：
 ${guidelinesContext}
@@ -4845,8 +4876,8 @@ ${completenessRule} 功能描述只在E行填写。`;
 
             const targetRequirement = isQuantityMode
                 ? (maximizeQuantity
-                    ? `- 保底目标至少 ${effectiveTarget || 50} 个功能过程（当前已完成 ${completedFunctions.length} 个）；在符合文档内容的基础上请继续深挖所有未覆盖或可进一步细拆的独立业务功能，不设上限`
-                    : `- 目标 ${effectiveTarget} 个功能过程，当前还差 ${Math.max(0, effectiveTarget - completedFunctions.length)} 个`)
+                    ? `- 保底参考目标 ${effectiveTarget || 50} 个功能过程（当前已完成 ${completedFunctions.length} 个）；在符合文档内容的基础上请继续深挖所有真实遗漏的独立业务功能；若原文已彻底穷尽请回复"[ALL_DONE]"`
+                    : `- 期望目标上限 ${effectiveTarget} 个功能过程，当前已完成 ${completedFunctions.length} 个（还差约 ${Math.max(0, effectiveTarget - completedFunctions.length)} 个）；**宁少勿假，若原文真实业务已全部覆盖请直接回复"[ALL_DONE]"，严禁同义改名凑数**`)
                 : `- 请完整提取文档中所有尚未覆盖的功能过程，不设数量限制，以文档实际内容为准`;
 
             userPrompt = `继续分析文档中尚未拆分的功能过程。
@@ -4920,9 +4951,12 @@ ${targetRequirement}${quantityGranularityHint}
         // 本轮载荷（表格/完成标记）与覆盖审查后的最终流程决策是两个独立状态。
         // 只在服务端解析一次，随后把规范化行直接返回给客户端，避免前后端二次解析产生分歧。
         let isDone = reply.includes('[ALL_DONE]');
-        const roundTableData = limitSubprocessesPerFunction(
+        const parsedRoundRows = limitSubprocessesPerFunction(
             ensureFunctionDescriptions(parseMarkdownTable(reply))
         );
+        const roundTableData = parsedRoundRows.length > 0
+            ? sanitizeCosmicTableData(parsedRoundRows, { useEnhancedExperience }).tableData
+            : parsedRoundRows;
         const initialRoundResult = describeContinueAnalysisRound({
             reply,
             tableData: roundTableData,

@@ -876,7 +876,123 @@ function sanitizeCosmicTableData(tableData = [], {
     };
 }
 
+const DEFAULT_AVG_CFP_PER_PROCESS = 4.25;
+
+function estimateTargetProcessCountFromCfp(targetCfp, avgCfp = DEFAULT_AVG_CFP_PER_PROCESS) {
+    const cfp = Number(targetCfp) || 0;
+    if (cfp <= 0) return 0;
+    const rate = Number(avgCfp) > 0 ? Number(avgCfp) : DEFAULT_AVG_CFP_PER_PROCESS;
+    return Math.max(1, Math.round(cfp / rate));
+}
+
+function filterAndCleanQuantityFunctions(functions = []) {
+    if (!Array.isArray(functions) || functions.length === 0) {
+        return { functions: [], droppedUiCount: 0, cleanedNameCount: 0 };
+    }
+    const kept = [];
+    let droppedUiCount = 0;
+    let cleanedNameCount = 0;
+
+    for (const item of functions) {
+        if (!item || !item.functionName) continue;
+        const rawName = String(item.functionName || '').trim();
+        if (!rawName) continue;
+        if (isPureUiMicroInteractionName(rawName)) {
+            droppedUiCount += 1;
+            continue;
+        }
+        const cleanedName = stripUiJargonFromProcessName(rawName);
+        if (!cleanedName || isPureUiMicroInteractionName(cleanedName)) {
+            droppedUiCount += 1;
+            continue;
+        }
+        if (cleanedName !== rawName) cleanedNameCount += 1;
+        kept.push({
+            ...item,
+            functionName: cleanedName,
+            functionalUser: normalizeFunctionalUserText(item.triggerEvent, item.functionalUser),
+        });
+    }
+
+    return { functions: kept, droppedUiCount, cleanedNameCount };
+}
+
+function scoreFunctionBusinessPriority(func) {
+    const name = String(func?.functionName || '').replace(/^\[[^\]]+\]\s*/, '').trim();
+    const trigger = String(func?.triggerEvent || '').trim();
+    if (!name) return -100;
+
+    let score = 10;
+    // 核心事务、审批流、派单闭环、数据采集/清洗/生成/测算、规则配置
+    if (/^(?:定时|批量|人工(?:触发)?)?(?:新增|新建|创建|提交|修改|编辑|更新|删除|作废|审核|审批|复核|驳回|通过|派发|派单|受理|回单|闭环|归档|取消|重开|采集|清洗|入库|生成|测算|核算|配置|撤回|补录|回填|修正|重提|登记)/.test(name)) {
+        score += 30;
+    } else if (/^(?:定时|批量)?(?:导入|导出|下载.*模板|同步|推送|接收)/.test(name)) {
+        score += 24;
+    } else if (/^(?:查询|汇总|统计|盘点|排行|比对|追溯)/.test(name)) {
+        score += 16;
+    } else if (/^(?:查看|预览|展示)/.test(name)) {
+        score += 8;
+    }
+
+    // 时钟触发与外部接口属于高价值独立边界过程
+    if (trigger === '时钟触发' || /^定时/.test(name)) score += 8;
+    if (trigger === '接口调用触发') score += 10;
+
+    // 偏前端辅助/边缘草稿/微预览适度降权，避免裁剪时挤掉主业务
+    if (/(?:草稿|提示|引导|说明页|帮助|皮肤|主题|排序偏好|列宽)/.test(name)) score -= 18;
+    if (hasCompoundProcessConjunction(name)) score -= 12;
+    if (name.length < 4) score -= 8;
+
+    return score;
+}
+
+function selectHighPriorityFunctions(functions = [], limit = 0) {
+    const list = Array.isArray(functions) ? functions : [];
+    const maxCount = Math.max(0, Math.floor(Number(limit) || 0));
+    if (maxCount <= 0 || list.length <= maxCount) {
+        return { functions: list.slice(), trimmedCount: 0 };
+    }
+
+    // 将文档分为至多 4 个区段做温和均衡加权，防止超量裁剪时把后半段核心模块一刀切掉
+    const bucketCount = Math.min(4, Math.max(1, Math.ceil(list.length / 8)));
+    const scored = list.map((func, index) => ({
+        func,
+        index,
+        bucket: Math.min(bucketCount - 1, Math.floor((index * bucketCount) / list.length)),
+        score: scoreFunctionBusinessPriority(func),
+    }));
+
+    // 先确保每个区段至少按配额保留高分项，再按全局高分补齐至 maxCount
+    const perBucketFloor = Math.max(1, Math.floor((maxCount * 0.6) / bucketCount));
+    const chosenIndices = new Set();
+
+    for (let b = 0; b < bucketCount; b += 1) {
+        const bucketItems = scored
+            .filter(item => item.bucket === b)
+            .sort((a, bItem) => (bItem.score - a.score) || (a.index - bItem.index));
+        for (const item of bucketItems.slice(0, perBucketFloor)) {
+            if (chosenIndices.size >= maxCount) break;
+            chosenIndices.add(item.index);
+        }
+    }
+
+    const remaining = scored
+        .filter(item => !chosenIndices.has(item.index))
+        .sort((a, bItem) => (bItem.score - a.score) || (a.index - bItem.index));
+    for (const item of remaining) {
+        if (chosenIndices.size >= maxCount) break;
+        chosenIndices.add(item.index);
+    }
+
+    const selected = list.filter((_, index) => chosenIndices.has(index));
+    return {
+        functions: selected,
+        trimmedCount: list.length - selected.length,
+    };
+}
+
 module.exports = {
+    DEFAULT_AVG_CFP_PER_PROCESS,
     COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE,
     COSMIC_CLIPPED_ENDING_RE,
     COSMIC_UI_JARGON_RE,
@@ -892,6 +1008,10 @@ module.exports = {
     sanitizeSubProcessDesc,
     disambiguateSubProcessDesc,
     normalizeDataAttributes,
+    estimateTargetProcessCountFromCfp,
+    filterAndCleanQuantityFunctions,
+    scoreFunctionBusinessPriority,
+    selectHighPriorityFunctions,
     auditCosmicTableQuality,
     sanitizeCosmicTableData,
 };

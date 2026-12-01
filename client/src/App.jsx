@@ -479,7 +479,13 @@ function App({ user, token, onLogout }) {
     // ═══ 借鉴NESMA的新功能 ═══
     const [moduleStructure, setModuleStructure] = useState(null); // 三级模块结构
     const [extractionMode, setExtractionMode] = useState('precise'); // 'precise' | 'quantity'
-    const [totalTargetCount, setTotalTargetCount] = useState(50); // 数量优先目标数
+    const [totalTargetCount, setTotalTargetCount] = useState(50); // 数量优先目标功能过程数
+    const [quantityTargetUnit, setQuantityTargetUnit] = useState(() => {
+        if (typeof window !== 'undefined') {
+            return window.localStorage.getItem('cosmicQuantityTargetUnit') === 'cfp' ? 'cfp' : 'process';
+        }
+        return 'process';
+    }); // 'process' | 'cfp'
     const [quantityMaximize, setQuantityMaximize] = useState(() => {
         if (typeof window !== 'undefined') {
             const saved = window.localStorage.getItem('cosmicQuantityMaximize');
@@ -995,6 +1001,11 @@ function App({ user, token, onLogout }) {
         return declaredTotal || summedTotal;
     }, [moduleStructure]);
 
+    const QUANTITY_AVG_CFP = 4.25;
+    const displayedQuantityTarget = quantityTargetUnit === 'cfp'
+        ? Math.round((Number(totalTargetCount) || 0) * QUANTITY_AVG_CFP)
+        : totalTargetCount;
+
     const updateQuantityTotalTarget = useCallback((nextTotal) => {
         const safeTotal = Math.max(0, parseInt(nextTotal, 10) || 0);
         setTotalTargetCount(safeTotal);
@@ -1004,6 +1015,24 @@ function App({ user, token, onLogout }) {
             return prev.map((item, index) => ({ ...item, target: targets[index] || 0 }));
         });
     }, [allocateQuantityTargets]);
+
+    const updateQuantityTargetByUnit = useCallback((rawValue) => {
+        const parsed = Math.max(0, parseInt(rawValue, 10) || 0);
+        const processTarget = quantityTargetUnit === 'cfp'
+            ? (parsed > 0 ? Math.max(1, Math.round(parsed / QUANTITY_AVG_CFP)) : 0)
+            : parsed;
+        updateQuantityTotalTarget(processTarget);
+    }, [quantityTargetUnit, updateQuantityTotalTarget]);
+
+    const toggleQuantityTargetUnit = useCallback(() => {
+        setQuantityTargetUnit(prev => {
+            const next = prev === 'cfp' ? 'process' : 'cfp';
+            if (typeof window !== 'undefined') {
+                window.localStorage.setItem('cosmicQuantityTargetUnit', next);
+            }
+            return next;
+        });
+    }, []);
 
     const switchToQuantityMode = useCallback((targetTotal = null, openPlan = false) => {
         const estimateTotal = getModuleEstimateTotal();
@@ -1790,6 +1819,7 @@ function App({ user, token, onLogout }) {
         let totalCount = 0;
         const extractedWithEvidence = [];
         const sourceDiagnostics = [];
+        const quantityDiagnostics = [];
         const failedChapters = [];
         const requestTrackedExtraction = async (payload, options) => {
             try {
@@ -1801,6 +1831,7 @@ function App({ user, token, onLogout }) {
                     ...func, sourceChapter: func.sourceChapter || payload.chapterName
                 })));
                 if (response.data.sourceDiagnostics) sourceDiagnostics.push(response.data.sourceDiagnostics);
+                if (response.data.countDiagnostics) quantityDiagnostics.push(response.data.countDiagnostics);
                 return response;
             } catch (error) {
                 if (signal.aborted || error.name === 'AbortError' || error.name === 'CanceledError') throw error;
@@ -1811,7 +1842,7 @@ function App({ user, token, onLogout }) {
         };
         const parseCollectedFunctions = () => deduplicateFunctionObjects(
             attachFunctionEvidence(inheritMissingFunctionLevels(parseFunctionListText(allFunctions)), extractedWithEvidence),
-            { semantic: (extractionMode !== 'quantity' || quantityMaximize) && !extractedWithEvidence.some(func => func.documentEvidence) }
+            { semantic: !extractedWithEvidence.some(func => func.documentEvidence) }
         );
         const quantityTotalTarget = extractionMode === 'quantity'
             ? (quantityPlan ? quantityPlan.reduce((s, p) => s + p.target, 0) : totalTargetCount)
@@ -2133,12 +2164,20 @@ function App({ user, token, onLogout }) {
             const sourceNote = sourceDiagnostics.length
                 ? `\n\n已处理 **${sourceDiagnostics.reduce((sum, item) => sum + (Number(item.completedChunks) || 0), 0)}** 个原文片段，其中 **${sourceDiagnostics.reduce((sum, item) => sum + (Number(item.reviewedChunks) || 0), 0)}** 个已复核。片段处理完成不等于业务覆盖率为 100%。${sourceDiagnostics.flatMap(item => item.warnings || []).length ? `\n${[...new Set(sourceDiagnostics.flatMap(item => item.warnings || []))].join('；')}` : ''}`
                 : '';
+            const qtyRemovedDupes = quantityDiagnostics.reduce((sum, item) => sum + (Number(item.removedByDedupe) || 0), 0);
+            const qtyDroppedUi = quantityDiagnostics.reduce((sum, item) => sum + (Number(item.qualityGuardrails?.droppedUiCount) || 0), 0);
+            const qtyPriorityTrimmed = quantityDiagnostics.reduce((sum, item) => sum + (Number(item.qualityGuardrails?.priorityTrimmedCount) || 0), 0);
+            const qtyExhausted = quantityDiagnostics.some(item => item.exhaustedByDocument || item.qualityGuardrails?.exhaustedByDocument);
+            const qtyEstimatedCfp = Math.round(leveledParsed.length * QUANTITY_AVG_CFP);
+            const quantityQualityNote = extractionMode === 'quantity'
+                ? `\n\n🛡️ **数量优先高质量护栏**：预计总规模约 **${qtyEstimatedCfp} CFP**（按均 ${QUANTITY_AVG_CFP} 计，含合规 5-CFP 双读/双写）；全程强制语义去重${qtyRemovedDupes > 0 ? `（拦截同义重复 ${qtyRemovedDupes} 项）` : ''}${qtyDroppedUi > 0 ? `、过滤纯界面微交互 ${qtyDroppedUi} 项` : ''}${qtyPriorityTrimmed > 0 ? `、按业务主干智能精选裁剪 ${qtyPriorityTrimmed} 项` : ''}。${qtyExhausted && !quantityMaximize && quantityTotalTarget > leveledParsed.length ? `\n> 已触发**原文承载上限熔断**：原文真实业务已充分穷尽（实际 ${leveledParsed.length} 个过程，低于设定上限 ${quantityTotalTarget} 个），系统遵循“宁少勿假”原则自动停止，未进行注水凑数。` : ''}`
+                : '';
 
             setMessages(prev => {
                 const filtered = prev.filter(m => !m.content.startsWith('🔍'));
                 return [...filtered, {
                     role: 'assistant',
-                    content: `## 功能过程提取完成\n\n使用 **${extractionModeLabel}** 从 **${selectedChapters.length}** 个章节中共识别到 **${leveledParsed.length}** 个功能过程。\n\n触发类型分布：${triggerSummary || '无'}${sourceNote}${estimateGapNote}\n\n${leveledParsed.length === 0 ? '当前原文未识别到有依据的功能过程，请补充具体业务要求后重试。' : options.autoContinue ? '正在按原文依据继续进行 COSMIC 拆分。' : '请点击**「查看/编辑功能列表」**按钮检查和修改，确认后点击**「开始COSMIC拆分」**。'}`,
+                    content: `## 功能过程提取完成\n\n使用 **${extractionModeLabel}** 从 **${selectedChapters.length}** 个章节中共识别到 **${leveledParsed.length}** 个功能过程。\n\n触发类型分布：${triggerSummary || '无'}${sourceNote}${quantityQualityNote}${estimateGapNote}\n\n${leveledParsed.length === 0 ? '当前原文未识别到有依据的功能过程，请补充具体业务要求后重试。' : options.autoContinue ? '正在按原文依据继续进行 COSMIC 拆分。' : '请点击**「查看/编辑功能列表」**按钮检查和修改，确认后点击**「开始COSMIC拆分」**。'}`,
                     showFunctionListActions: leveledParsed.length > 0 && !options.autoContinue,
                     showQuantityEstimateActions: false,
                     estimateTarget: moduleEstimateTotal
@@ -4334,7 +4373,7 @@ function App({ user, token, onLogout }) {
                         func?.functionName
                         && !existingFunctionKeys.has(normalizeProcName(func.functionName))
                     )),
-                    { semantic: extractionMode !== 'quantity' }
+                    { semantic: true }
                 );
                 if (newFunctions.length === 0) {
                     throw new Error('补充提取结果与已有功能重复，没有可新增的功能过程');
@@ -4407,7 +4446,7 @@ function App({ user, token, onLogout }) {
                                     selected: func.selected !== false
                                 }))
                             ]),
-                            { semantic: extractionMode !== 'quantity' }
+                            { semantic: true }
                         );
                         const newTableData = orderCosmicTableData([...tableData, ...deduped], mergedFunctions, moduleStructure);
                         setTableData(newTableData);
@@ -4795,16 +4834,28 @@ function App({ user, token, onLogout }) {
                         {extractionMode === 'quantity' && (
                             <>
                                 <div className="setting-row">
-                                    <span className="setting-label">
-                                        {quantityMaximize ? '数量优先·保底目标' : '数量优先·目标总数'}
+                                    <span className="setting-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                                        <span>{quantityMaximize ? '数量优先·保底目标' : '数量优先·目标上限'}（{quantityTargetUnit === 'cfp' ? 'CFP' : '过程数'}）</span>
+                                        <button
+                                            type="button"
+                                            onClick={toggleQuantityTargetUnit}
+                                            style={{ padding: '1px 6px', fontSize: 10, borderRadius: 4, border: '1px solid rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.1)', color: '#d97706', cursor: 'pointer', fontWeight: 600 }}
+                                        >
+                                            切为{quantityTargetUnit === 'cfp' ? '按过程数' : '按CFP'}
+                                        </button>
                                     </span>
                                     <input
                                         type="number"
                                         className="setting-input number-input"
-                                        value={totalTargetCount}
-                                        onChange={e => updateQuantityTotalTarget(e.target.value)}
+                                        value={displayedQuantityTarget}
+                                        onChange={e => updateQuantityTargetByUnit(e.target.value)}
                                         min={0}
                                     />
+                                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                        {quantityTargetUnit === 'cfp'
+                                            ? `折合约 ${totalTargetCount} 个过程（按均 ${QUANTITY_AVG_CFP} CFP/过程，含合规5-CFP）`
+                                            : `预计约 ${Math.round((Number(totalTargetCount) || 0) * QUANTITY_AVG_CFP)} CFP（按均 ${QUANTITY_AVG_CFP} 计）`}
+                                    </span>
                                 </div>
                                 <div className="setting-row" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                                     <span className="setting-label" style={{ marginBottom: 0 }}>尽多细拆（不封顶）</span>
@@ -5171,21 +5222,33 @@ function App({ user, token, onLogout }) {
                                         {extractionMode === 'quantity' && (
                                             <>
                                                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.3)', borderRadius: 8, padding: '3px 8px' }}>
-                                                    <span style={{ fontSize: 11, color: '#f59e0b', whiteSpace: 'nowrap' }}>{quantityMaximize ? '保底目标：' : '目标总数：'}</span>
+                                                    <span style={{ fontSize: 11, color: '#f59e0b', whiteSpace: 'nowrap' }}>{quantityMaximize ? '保底目标：' : '目标上限：'}</span>
                                                     <input
-                                                        type="number" min={0} step={1}
-                                                        value={totalTargetCount}
-                                                        onChange={e => updateQuantityTotalTarget(e.target.value)}
-                                                        style={{ width: 60, padding: '1px 4px', fontSize: 13, border: '1px solid rgba(245,158,11,0.4)', borderRadius: 4, background: 'transparent', color: '#d97706', fontWeight: 700, textAlign: 'center', outline: 'none' }}
+                                                        type="number" min={0} step={quantityTargetUnit === 'cfp' ? 50 : 1}
+                                                        value={displayedQuantityTarget}
+                                                        onChange={e => updateQuantityTargetByUnit(e.target.value)}
+                                                        style={{ width: 64, padding: '1px 4px', fontSize: 13, border: '1px solid rgba(245,158,11,0.4)', borderRadius: 4, background: 'transparent', color: '#d97706', fontWeight: 700, textAlign: 'center', outline: 'none' }}
                                                     />
-                                                    <span style={{ fontSize: 11, color: '#f59e0b' }}>个</span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={toggleQuantityTargetUnit}
+                                                        title="点击切换按 CFP 总数或按功能过程数输入目标（按均 4.25 CFP/过程 自动换算）"
+                                                        style={{ padding: '1px 6px', fontSize: 11, borderRadius: 4, border: '1px solid rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.16)', color: '#d97706', cursor: 'pointer', fontWeight: 700, whiteSpace: 'nowrap' }}
+                                                    >
+                                                        {quantityTargetUnit === 'cfp' ? 'CFP ⇄' : '个 ⇄'}
+                                                    </button>
+                                                    <span style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                                                        {quantityTargetUnit === 'cfp'
+                                                            ? `≈${totalTargetCount}过程`
+                                                            : `≈${Math.round((Number(totalTargetCount) || 0) * QUANTITY_AVG_CFP)}CFP`}
+                                                    </span>
                                                 </div>
                                                 <button
                                                     onClick={() => setQuantityMaximize(prev => !prev)}
-                                                    title={quantityMaximize ? '当前：在符合文档内容的基础上尽可能多拆，不裁剪超出保底数的有效功能；点击切回精确目标数' : '点击开启：按文档内容尽可能多拆（不封顶）'}
+                                                    title={quantityMaximize ? '当前：在符合文档内容的基础上尽可能多拆，不裁剪超出保底数的有效功能；点击切回高质量目标上限' : '点击开启：按文档内容尽可能多拆（不封顶）'}
                                                     style={{ padding: '3px 10px', borderRadius: 8, fontSize: 11, border: quantityMaximize ? '1px solid #d97706' : '1px solid var(--border-subtle)', cursor: 'pointer', background: quantityMaximize ? 'rgba(245,158,11,0.22)' : 'var(--bg-tertiary)', color: quantityMaximize ? '#d97706' : 'var(--text-secondary)', fontWeight: 600, transition: 'all 0.15s', whiteSpace: 'nowrap' }}
                                                 >
-                                                    {quantityMaximize ? '✓ 尽多细拆（不封顶）' : '精确目标数'}
+                                                    {quantityMaximize ? '✓ 尽多细拆（不封顶）' : '按目标上限'}
                                                 </button>
                                                 {quantityPlan && (
                                                     <button
@@ -5195,7 +5258,7 @@ function App({ user, token, onLogout }) {
                                                         <FileText size={12} /> 调整规划（{quantityPlan.length}个模块）
                                                     </button>
                                                 )}
-                                                <span style={{ fontSize: 11, color: '#f59e0b', display: 'inline-flex', alignItems: 'center', gap: 4 }}><Zap size={12} /> {quantityMaximize ? '忠于原文按CRUD/流程/报表/接口八维深挖，自动语义去重且不封顶' : '目标少时筛选精简，目标多时扩展补足；目标为0的模块会提示跳过'}</span>
+                                                <span style={{ fontSize: 11, color: '#f59e0b', display: 'inline-flex', alignItems: 'center', gap: 4 }}><Zap size={12} /> {quantityMaximize ? '忠于原文八维深挖 + 全程语义去重 + 合规5-CFP，穷尽自动停' : '高质量红线：全程语义去重 + 业务主干精选裁剪 + 原文穷尽熔断（宁少勿假）'}</span>
                                             </>
                                         )}
                                         {extractionMode === 'precise' && (
@@ -5594,6 +5657,7 @@ function App({ user, token, onLogout }) {
                                         <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
                                             共 {quantityPlan.length} 个三级模块 · 目标合计&nbsp;
                                             <strong style={{ color: '#f59e0b' }}>{quantityPlan.reduce((s, p) => s + p.target, 0)}</strong> 个功能过程
+                                            （约 <strong style={{ color: '#d97706' }}>{Math.round(quantityPlan.reduce((s, p) => s + p.target, 0) * QUANTITY_AVG_CFP)}</strong> CFP）
                                         </span>
                                         <button className="btn btn-ghost btn-icon" onClick={() => setShowQuantityPlan(false)}>
                                             <X size={18} />
@@ -5603,14 +5667,20 @@ function App({ user, token, onLogout }) {
 
                                 {/* 总量重新分配工具栏 */}
                                 <div style={{ padding: '10px 20px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', background: 'rgba(245,158,11,0.04)' }}>
-                                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>重新按总目标数分配：</span>
+                                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>重新按总目标分配：</span>
                                     <input
-                                        type="number" min={0} step={1}
-                                        value={totalTargetCount}
-                                        onChange={e => updateQuantityTotalTarget(e.target.value)}
-                                        style={{ width: 80, padding: '3px 6px', fontSize: 13, border: '1px solid var(--border-subtle)', borderRadius: 6, background: 'var(--bg-secondary)', color: 'var(--text-primary)', textAlign: 'center' }}
+                                        type="number" min={0} step={quantityTargetUnit === 'cfp' ? 50 : 1}
+                                        value={displayedQuantityTarget}
+                                        onChange={e => updateQuantityTargetByUnit(e.target.value)}
+                                        style={{ width: 84, padding: '3px 6px', fontSize: 13, border: '1px solid var(--border-subtle)', borderRadius: 6, background: 'var(--bg-secondary)', color: 'var(--text-primary)', textAlign: 'center' }}
                                     />
-                                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>个</span>
+                                    <button
+                                        type="button"
+                                        onClick={toggleQuantityTargetUnit}
+                                        style={{ padding: '3px 8px', borderRadius: 6, fontSize: 12, border: '1px solid rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.12)', color: '#d97706', cursor: 'pointer', fontWeight: 600 }}
+                                    >
+                                        {quantityTargetUnit === 'cfp' ? 'CFP（切过程数）' : '个（切按CFP）'}
+                                    </button>
                                     <button
                                         onClick={() => {
                                             const mods = quantityPlan;
