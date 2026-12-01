@@ -125,7 +125,7 @@ function orderCosmicTableData(rows) {
 
 const COSMIC_FORBIDDEN_SUBPROCESS_VERB_RE = /(?:校验|验证|核查|统计|计算|分析)/;
 const COSMIC_CLIPPED_ENDING_RE = /(?:查阅志|审计志|操作志|触发令|查看令|查询令|导出令|处理果|查询果|汇总果|日志记|数据记)$/;
-const COSMIC_UI_JARGON_RE = /(?:(?:\d+|[一二三四五六七八九十两]+)列(?:分页)?|顶部(?:[一二三四五六七八九十两\d]+项)?指标卡(?:片)?|指标卡片|弹窗|弹框|抽屉|高亮标红|标红高亮|高亮展示|色块渲染|图标高亮|按钮点击|点击按钮|页签切换|切换\s*Tab)/i;
+const COSMIC_UI_JARGON_RE = /(?:(?:\d+|[一二三四五六七八九十两]+)列(?:分页)?|顶部(?:[一二三四五六七八九十两\d]+项)?(?:待办|统计|汇总|核心)?指标(?:卡(?:片)?)?|指标卡片?|统计卡片?|汇总卡片?|数据卡片?|概览卡片?|弹窗|弹框|抽屉|高亮标红|标红高亮|高亮展示|色块渲染|图标高亮|按钮点击|点击按钮|页签切换|切换\s*Tab)/i;
 const COSMIC_COMPOUND_VERB_RE = /(?:查询|查看|检索|新增|创建|新建|修改|编辑|更新|删除|作废|导出|导入|上传|下载|审批|审核|驳回|派单|派发|受理|归档|关闭|取消|生成|重算|同步|推送|执行|回填|发布|启用|停用)/;
 const COSMIC_LEADING_SUBPROCESS_VERB_RE = /^(接收|读取|检索|获取|保存|更新|写入|记录|返回|呈现|输出|删除|提交|触发|下发|同步)/;
 
@@ -166,6 +166,8 @@ function stripUiJargonFromProcessName(name) {
         .replace(/(?:顶部)?(?:[一二三四五六七八九十两\d]+项)?(?:KPI)?指标卡片?/g, (match) => (
             /KPI/i.test(match) ? 'KPI指标统计结果' : '指标统计结果'
         ))
+        .replace(/(?:顶部)?(?:[一二三四五六七八九十两\d]+项)?(?:统计|汇总|数据|概览)卡片?/g, '统计结果')
+        .replace(/顶部(?:[一二三四五六七八九十两\d]+项)?(?=(?:待办|统计|汇总|核心)?指标)/g, '')
         .replace(/(?:\d+|[一二三四五六七八九十两]+)列(?:分页)?/g, '')
         .replace(/(?:分页|高亮标红|标红高亮|色块渲染|图标高亮)(?=清单|列表|台账|明细|记录|结果|$)/g, '')
         .replace(/详情详情/g, '详情')
@@ -181,7 +183,23 @@ function stripUiJargonFromProcessName(name) {
 function isPureUiMicroInteractionName(name) {
     const text = String(name || '').normalize('NFKC').replace(/^\[[^\]]+\]\s*/, '').trim();
     if (!text) return false;
-    return /^(?:高亮标红|标红高亮|渲染|绘制|切换\s*Tab|切换页签|点击按钮|调整列宽|展开收起|收起弹窗|关闭弹窗|切换深色主题|切换浅色主题|切换皮肤|显示提示气泡|悬停提示)/.test(text);
+    return /^(?:高亮标红|标红高亮|渲染|绘制|切换\s*Tab|切换页签|点击按钮|调整列宽|展开收起|收起弹窗|关闭弹窗|切换深色主题|切换浅色主题|切换皮肤|显示提示气泡|悬停提示|联动筛选|快速切换|切换筛选|前端切换|重置筛选|清空筛选|按.{1,8}快速切换)/.test(text)
+        || /^(?:修改|调整|设置|变更|切换|重置|清空).{0,20}(?:筛选条件|过滤条件|查询条件|搜索条件|排序方式|分页大小|每页条数)$/.test(text);
+}
+
+function isPseudoMicroProcessName(name) {
+    const text = String(name || '').normalize('NFKC').replace(/^\[[^\]]+\]\s*/, '').trim();
+    if (!text) return false;
+    if (isPureUiMicroInteractionName(text)) return true;
+    // 1. 单字段生成/拼接/格式化伪过程（如“定时生成工单编号”“定时生成工单主题”“定时拼接关联流水号”）
+    if (/^(?:定时|自动|人工|批量)?(?:自动)?(?:生成|拼接|组装|填充|格式化).{0,24}(?:编号|单号|流水号|主题|标题|ID|前缀|后缀|字段|默认值)$/.test(text)) {
+        return true;
+    }
+    // 2. 纯静态校验/合法性判断伪过程（移动评估模板第8条：静态判断不作为功能点）
+    if (/^(?:定时|自动|人工|批量)?(?:校验|验证|合法性校验|格式校验|一致性校验|静态校验).{0,32}(?:一致性|合法性|完整性|格式|必填项?|范围|重复性|非空)$/.test(text)) {
+        return true;
+    }
+    return false;
 }
 
 function hasCompoundProcessConjunction(name) {
@@ -897,12 +915,12 @@ function filterAndCleanQuantityFunctions(functions = []) {
         if (!item || !item.functionName) continue;
         const rawName = String(item.functionName || '').trim();
         if (!rawName) continue;
-        if (isPureUiMicroInteractionName(rawName)) {
+        if (isPseudoMicroProcessName(rawName)) {
             droppedUiCount += 1;
             continue;
         }
         const cleanedName = stripUiJargonFromProcessName(rawName);
-        if (!cleanedName || isPureUiMicroInteractionName(cleanedName)) {
+        if (!cleanedName || isPseudoMicroProcessName(cleanedName)) {
             droppedUiCount += 1;
             continue;
         }
@@ -1004,6 +1022,7 @@ module.exports = {
     orderCosmicTableData,
     stripUiJargonFromProcessName,
     isPureUiMicroInteractionName,
+    isPseudoMicroProcessName,
     hasCompoundProcessConjunction,
     sanitizeSubProcessDesc,
     disambiguateSubProcessDesc,

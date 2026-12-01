@@ -351,4 +351,35 @@ function createQuantityHarness(callAIWithRetry) {
     );
 }
 
+// 9. 精准拦截单字段生成/拼接、静态校验、筛选微交互并净化“统计卡片”，同时完整保留多厂家拆分（零误伤）。
+{
+    const sample = [
+        { functionName: '查询华为资源调配待审核清单', triggerEvent: '用户触发' },
+        { functionName: '查询中兴资源调配待审核清单', triggerEvent: '用户触发' },
+        { functionName: '登记华为OMC网关加载执行结果', triggerEvent: '用户触发' },
+        { functionName: '查看License调度工单统计卡片', triggerEvent: '用户触发' },
+        { functionName: '统计顶部待办指标数量', triggerEvent: '用户触发' },
+        { functionName: '定时生成License调度工单编号', triggerEvent: '时钟触发' },
+        { functionName: '定时生成License调度工单主题', triggerEvent: '时钟触发' },
+        { functionName: '定时拼接License调度工单关联流水号', triggerEvent: '时钟触发' },
+        { functionName: '定时校验License调度工单站点及License类型范围一致性', triggerEvent: '时钟触发' },
+        { functionName: '修改License调度工单筛选条件', triggerEvent: '用户触发' },
+        { functionName: '按状态快速切换工单清单', triggerEvent: '用户触发' },
+        { functionName: '联动筛选待审核清单', triggerEvent: '用户触发' },
+        { functionName: '配置工单编号规则', triggerEvent: '用户触发' },
+        { functionName: '比对非取消调度工单识别异常波动', triggerEvent: '时钟触发' },
+    ];
+    const res = filterAndCleanQuantityFunctions(sample);
+    const keptNames = res.functions.map(item => item.functionName);
+    assert.ok(keptNames.includes('查询华为资源调配待审核清单'), 'multi-vendor Huawei query must be preserved');
+    assert.ok(keptNames.includes('查询中兴资源调配待审核清单'), 'multi-vendor ZTE query must be preserved');
+    assert.ok(keptNames.includes('登记华为OMC网关加载执行结果'), 'multi-vendor execution must be preserved');
+    assert.ok(keptNames.includes('查看License调度工单统计结果'), '统计卡片 must be cleaned to 统计结果');
+    assert.ok(keptNames.includes('统计待办指标数量'), '顶部待办指标 must drop 顶部');
+    assert.ok(keptNames.includes('配置工单编号规则'), 'rule configuration must not be falsely blocked');
+    assert.ok(keptNames.includes('比对非取消调度工单识别异常波动'), 'business comparison must not be falsely blocked');
+    assert.equal(res.droppedUiCount, 7, `expected 7 pseudo/micro items dropped, got ${res.droppedUiCount}: ${keptNames.join(', ')}`);
+    assert.equal(keptNames.length, 7);
+}
+
 console.log('COSMIC quantity priority optimization tests passed');
